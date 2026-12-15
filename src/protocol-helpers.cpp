@@ -29,7 +29,11 @@ OBSData variantMapToOBSData(const QVariantMap &map)
 			obs_data_set_int(data, QT_TO_UTF8(iter.key()), iter.value().toLongLong());
 			break;
 		case QMetaType::Float:
-			obs_data_set_double(data, QT_TO_UTF8(iter.key()), iter.value().toFloat());
+		case QMetaType::Double:
+			obs_data_set_double(data, QT_TO_UTF8(iter.key()), iter.value().toDouble());
+			break;
+		case QMetaType::Bool:
+			obs_data_set_bool(data, QT_TO_UTF8(iter.key()), iter.value().toBool());
 			break;
 		case QMetaType::QString:
 			obs_data_set_string(data, QT_TO_UTF8(iter.key()), QT_TO_UTF8(iter.value().toString()));
