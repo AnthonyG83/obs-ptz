@@ -86,7 +86,7 @@ protected:
 	/* Fade to black around a move of a live camera */
 	bool fade_enabled = false;
 	int fade_ms = 500;
-	int fade_timeout_ms = 10000;
+	int fade_timeout_ms = 2000;
 	int fade_state = 0; /* 0 idle, 1 fading out, 2 black and moving, 3 fading in */
 	double fade_level = 0.0; /* 0 = picture, 1 = black */
 	int fade_pending_preset = -1;

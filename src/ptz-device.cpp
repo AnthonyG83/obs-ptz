@@ -284,7 +284,7 @@ void PTZDevice::getDefaults(OBSData config) const
 	obs_data_set_default_int(config, "autosave_delay_s", 3);
 	obs_data_set_default_bool(config, "fade_enabled", false);
 	obs_data_set_default_int(config, "fade_ms", 500);
-	obs_data_set_default_int(config, "fade_timeout_s", 10);
+	obs_data_set_default_int(config, "fade_timeout_s", 2);
 	obs_data_set_default_string(config, "calibrate_url", "http://localhost:8080/#/setup");
 }
 
@@ -322,7 +322,7 @@ void PTZDevice::update(OBSData config)
 		autosave_timer.stop();
 	fade_enabled = obs_data_get_bool(config, "fade_enabled");
 	fade_ms = (int)std::clamp<long long>(obs_data_get_int(config, "fade_ms"), 0, 5000);
-	fade_timeout_ms = (int)std::clamp<long long>(obs_data_get_int(config, "fade_timeout_s"), 2, 60) * 1000;
+	fade_timeout_ms = (int)std::clamp<long long>(obs_data_get_int(config, "fade_timeout_s"), 1, 60) * 1000;
 }
 
 void PTZDevice::save(OBSData config) const
@@ -408,7 +408,7 @@ obs_properties_t *PTZDevice::get_obs_properties()
 	p = obs_properties_add_bool(hall, "fade_enabled", obs_module_text("PTZ.Hall.Fade"));
 	obs_property_set_long_description(p, obs_module_text("PTZ.Hall.Fade.Tooltip"));
 	obs_properties_add_int_slider(hall, "fade_ms", obs_module_text("PTZ.Hall.FadeTime"), 0, 2000, 50);
-	obs_properties_add_int_slider(hall, "fade_timeout_s", obs_module_text("PTZ.Hall.FadeTimeout"), 2, 30, 1);
+	obs_properties_add_int_slider(hall, "fade_timeout_s", obs_module_text("PTZ.Hall.FadeTimeout"), 1, 30, 1);
 	p = obs_properties_add_text(hall, "lut_filter_name", obs_module_text("PTZ.Hall.LutFilter"), OBS_TEXT_DEFAULT);
 	obs_property_set_long_description(p, obs_module_text("PTZ.Hall.LutFilter.Tooltip"));
 	obs_properties_add_path(hall, "lut_default_path", obs_module_text("PTZ.Hall.LutDefault"), OBS_PATH_FILE,
