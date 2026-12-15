@@ -99,6 +99,8 @@ target_sources(
     src/ptz-device-hall.cpp
     src/ptz-picture.cpp
     src/ptz-picture.hpp
+    src/ptz-websocket.cpp
+    src/obs-websocket-api.h
     src/ptz-list-model.cpp
     src/ptz-preset-model.cpp
     src/settings.cpp

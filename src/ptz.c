@@ -26,6 +26,12 @@ bool obs_module_load()
 	return true;
 }
 
+void obs_module_post_load(void)
+{
+	/* obs-websocket registers its API during its own load */
+	ptz_websocket_register();
+}
+
 void obs_module_unload()
 {
 	ptz_unload_devices();
