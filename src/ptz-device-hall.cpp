@@ -440,3 +440,8 @@ void PTZDevice::onPositionTimer()
 	}
 	requestPositionUpdate();
 }
+
+QString PTZDevice::presetName(size_t id)
+{
+	return m_presetsModel.presetProperty(id, "name").toString();
+}
