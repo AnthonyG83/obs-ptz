@@ -34,6 +34,8 @@ struct ptz_action_source_data {
 	uint32_t preset_id;
 	double pan_speed;
 	double tilt_speed;
+	int delay_ms;
+	bool delay_transition;
 	obs_source_t *src;
 	bool was_preview;
 };
@@ -54,6 +56,8 @@ static void ptz_action_source_update(void *data, obs_data_t *settings)
 	context->preset_id = (uint32_t)obs_data_get_int(settings, "preset_id");
 	context->pan_speed = obs_data_get_double(settings, "pan_speed");
 	context->tilt_speed = obs_data_get_double(settings, "tilt_speed");
+	context->delay_ms = (int)obs_data_get_int(settings, "delay_ms");
+	context->delay_transition = obs_data_get_bool(settings, "delay_transition");
 }
 
 static void ptz_action_source_do_action(struct ptz_action_source_data *context)
@@ -63,6 +67,9 @@ static void ptz_action_source_do_action(struct ptz_action_source_data *context)
 	switch (context->action) {
 	case PTZ_ACTION_PRESET_RECALL:
 		calldata_set_int(&cd, "preset_id", context->preset_id);
+		/* Optional wait so the transition finishes before the move */
+		calldata_set_int(&cd, "delay_ms", context->delay_ms);
+		calldata_set_bool(&cd, "delay_add_transition", context->delay_transition);
 		proc_handler_call(ptz_get_proc_handler(), "ptz_preset_recall", &cd);
 		break;
 	case PTZ_ACTION_PRESET_SAVE:
@@ -211,6 +218,8 @@ static bool ptz_action_source_action_changed_cb(obs_properties_t *props, obs_pro
 	UNUSED_PARAMETER(prop);
 	property_set_visible(props, "preset_id",
 			     action == PTZ_ACTION_PRESET_RECALL || action == PTZ_ACTION_PRESET_SAVE);
+	property_set_visible(props, "delay_ms", action == PTZ_ACTION_PRESET_RECALL);
+	property_set_visible(props, "delay_transition", action == PTZ_ACTION_PRESET_RECALL);
 	property_set_visible(props, "pan_speed", action == PTZ_ACTION_PAN_TILT);
 	property_set_visible(props, "tilt_speed", action == PTZ_ACTION_PAN_TILT);
 	return true;
@@ -256,6 +265,8 @@ static obs_properties_t *ptz_action_source_get_properties(void *data)
 	obs_property_list_add_int(prop, "Stop", PTZ_ACTION_STOP);
 
 	obs_properties_add_list(props, "preset_id", "Preset", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_properties_add_int_slider(props, "delay_ms", obs_module_text("PTZ.Action.Delay"), 0, 5000, 50);
+	obs_properties_add_bool(props, "delay_transition", obs_module_text("PTZ.Action.DelayTransition"));
 	obs_properties_add_float_slider(props, "pan_speed", "Pan Speed", -1.0, 1.0, 0.01);
 	obs_properties_add_float_slider(props, "tilt_speed", "Tilt Speed", -1.0, 1.0, 0.01);
 	obs_properties_add_button2(props, "run_action", "Test Action", ptz_action_source_test_clicked_cb, data);
