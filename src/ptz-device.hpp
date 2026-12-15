@@ -7,12 +7,16 @@
 #pragma once
 
 #include <QObject>
+#include <QTimer>
+#include <QVariantMap>
+#include <optional>
 #include <obs.hpp>
 #include <obs-frontend-api.h>
 #include <qt-wrappers.hpp>
 #include <util/platform.h>
 #include "ptz.h"
 #include "ptz-preset-model.hpp"
+#include "ptz-picture.hpp"
 
 #define ptz_log(level, format, ...) \
 	blog(level, "[%s/%.12s] " format, this->type.c_str(), QT_TO_UTF8(this->objectName()), ##__VA_ARGS__)
@@ -59,9 +63,53 @@ protected:
 	// from other plugins
 	proc_handler_t *handler = nullptr;
 
+	/* Hall additions: picture profile, per-shot LUT, autosave, move delay */
+	QVariantMap hall_profile;
+	QString lut_filter_name;
+	QString lut_default_path;
+	QString calibrate_url;
+	bool autosave_enabled = false;
+	int autosave_delay_ms = 3000;
+	int last_recalled_preset = -1;
+	int autosave_preset = -1;
+	int autosave_count = 0;
+	bool autosave_nudged = false;
+	QTimer autosave_timer;
+	QTimer delayed_recall_timer;
+	int delayed_recall_preset = -1;
+	QTimer position_timer;
+	int position_capture_preset = -1;
+	QVariantMap position_last;
+	QVariantMap position_first;
+	bool position_changed = false;
+	int position_tries = 0;
+	/* Fade to black around a move of a live camera */
+	bool fade_enabled = false;
+	int fade_ms = 500;
+	int fade_timeout_ms = 10000;
+	int fade_state = 0; /* 0 idle, 1 fading out, 2 black and moving, 3 fading in */
+	double fade_level = 0.0; /* 0 = picture, 1 = black */
+	int fade_pending_preset = -1;
+	QTimer fade_anim_timer;
+	QTimer fade_safety_timer;
+	qint64 fade_anim_start = 0;
+	void fadeStep();
+	void fadeIn();
+	void setFadeLevel(double level);
+	bool sourceIsLive() const;
+	void doPresetRecall(int preset_id);
+	void userMoved(bool moving);
+	void startPositionCapture(int preset_id);
+	void applyPresetLut(int preset_id);
+	void onAutosaveTimeout();
+	void onPositionTimer();
+
 signals:
 	void settingsChanged(OBSData settings);
 	void connectionStatusChanged(bool connected);
+	void presetRecalled(int preset_id);
+	void moveFinished(int preset_id);
+	void presetAutosaved(int preset_id);
 
 public:
 	~PTZDevice();
@@ -142,6 +190,12 @@ protected slots:
 	virtual void memory_recall(int i) { Q_UNUSED(i); }
 	virtual void memory_reset(int i) { Q_UNUSED(i); }
 
+	/* Preset recall/save as seen by the user. These wrap memory_recall()
+	 * and memory_set() with the hall additions (picture, LUT, autosave) */
+	void presetRecallNow(int preset_id);
+	void presetRecallDelayed(int preset_id, int delay_ms, bool add_transition);
+	void presetSaveNow(int preset_id);
+
 	void stop(calldata_t *) { QMetaObject::invokeMethod(this, "stop"); }
 	void pantilt_home(calldata_t *) { QMetaObject::invokeMethod(this, "pantilt_home"); }
 	void pantilt_set_home(calldata_t *) { QMetaObject::invokeMethod(this, "pantilt_set_home"); }
@@ -156,6 +210,53 @@ protected slots:
 
 public:
 	virtual QAbstractListModel *presetModel() { return &m_presetsModel; }
+	PTZPresetListModel *presets() { return &m_presetsModel; }
+
+	/* Picture settings. Drivers that support them override the three
+	 * virtual methods; values are the camera's raw codes and are kept in
+	 * settings under "pic_<key>" */
+	virtual QList<PTZPictureControl> pictureControls() const { return {}; }
+	virtual void setPictureValue(const QString &key, int value)
+	{
+		Q_UNUSED(key);
+		Q_UNUSED(value);
+	}
+	virtual void refreshPicture() {}
+	std::optional<int> pictureValue(const QString &key) const;
+	QVariantMap currentPicture() const;
+	void applyPicture(const QVariantMap &picture);
+	QVariantMap hallProfile() const { return hall_profile; }
+	void setHallProfile(const QVariantMap &profile) { hall_profile = profile; }
+	/* The profile the camera should currently be in: the recalled preset's
+	 * own picture when it remembers one, otherwise the hall profile */
+	QVariantMap expectedPicture(QString *source = nullptr) const;
+	QList<PTZPictureDrift> pictureDrift() const;
+
+	/* Per preset options */
+	bool presetRemembersPicture(int preset_id);
+	void setPresetRemembersPicture(int preset_id, bool remember);
+	QString presetLut(int preset_id);
+	void setPresetLut(int preset_id, const QString &path);
+	bool presetAutosaveAllowed(int preset_id);
+	void setPresetAutosaveAllowed(int preset_id, bool allowed);
+	bool canUndoAutosave(int preset_id);
+	void undoAutosave(int preset_id);
+	int lastRecalledPreset() const { return last_recalled_preset; }
+
+	/* Device-wide hall options */
+	QString lutFilterName() const { return lut_filter_name; }
+	QString lutDefaultPath() const { return lut_default_path; }
+	void setLutDefaultPath(const QString &path);
+	QString calibrateUrl() const { return calibrate_url; }
+	bool autosaveEnabled() const { return autosave_enabled; }
+	obs_source_t *findLutFilter() const; /* caller releases */
+
+	/* Raw camera position, used to undo an autosave. Drivers that can
+	 * read their position back override these */
+	virtual QVariantMap currentPosition() const { return {}; }
+	virtual void restorePosition(const QVariantMap &pos) { Q_UNUSED(pos); }
+	virtual void requestPositionUpdate() {}
+
 	bool isLocked() const { return locked; };
 	bool isConnected() const { return connected; }
 	void setLock(bool state) { locked = state; }

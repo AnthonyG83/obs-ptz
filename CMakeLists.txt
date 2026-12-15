@@ -96,10 +96,14 @@ target_sources(
     src/ptz.c
     src/ptz-controls.cpp
     src/ptz-device.cpp
+    src/ptz-device-hall.cpp
+    src/ptz-picture.cpp
+    src/ptz-picture.hpp
     src/ptz-list-model.cpp
     src/ptz-preset-model.cpp
     src/settings.cpp
     src/ptz-visca.cpp
+    src/ptz-visca-picture.cpp
     src/ptz-visca-udp.cpp
     src/ptz-visca-tcp.cpp
     src/protocol-helpers.cpp

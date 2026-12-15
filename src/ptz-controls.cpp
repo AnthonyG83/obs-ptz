@@ -17,6 +17,14 @@
 #include <QResizeEvent>
 #include <QDockWidget>
 #include <QStylePainter>
+#include <QDesktopServices>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QLabel>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QUrl>
+#include <QUrlQuery>
 
 #include <qt-wrappers.hpp>
 #include "touch-control.hpp"
@@ -24,6 +32,7 @@
 #include "ptz-controls.hpp"
 #include "ptz-list-model.hpp"
 #include "settings.hpp"
+#include "ptz-picture.hpp"
 #include "ptz.h"
 
 const char *ptz_joy_action_axis_names[PTZ_JOY_ACTION_LAST_VALUE] = {"None",
@@ -106,6 +115,13 @@ void PTZControls::handleFrontendEvent(enum obs_frontend_event event)
 	switch (event) {
 	case OBS_FRONTEND_EVENT_TRANSITION_STOPPED:
 		updateMoveControls();
+		break;
+	case OBS_FRONTEND_EVENT_VIRTUALCAM_STARTED:
+	case OBS_FRONTEND_EVENT_STREAMING_STARTING:
+	case OBS_FRONTEND_EVENT_RECORDING_STARTING:
+		/* Before a meeting: warn if a camera's picture settings have
+		 * drifted from what they should be */
+		runDriftCheck(true);
 		break;
 	case OBS_FRONTEND_EVENT_SCENE_CHANGED:
 		if (autoselectEnabled() && !obs_frontend_preview_program_mode_active()) {
@@ -202,6 +218,27 @@ PTZControls::PTZControls(QWidget *parent) : QFrame(parent), ui(new Ui::PTZContro
 		&PTZControls::onHomeButtonContextMenu);
 
 	joystickSetup();
+
+	/* Hall additions: picture settings button and a one-line notice under
+	 * the controls (used to offer Undo after a preset autosave) */
+	pictureAction = new QAction(obs_module_text("PTZ.Picture.Button"), this);
+	pictureAction->setToolTip(obs_module_text("PTZ.Picture.Button.Tooltip"));
+	connect(pictureAction, &QAction::triggered, this,
+		[this]() { PTZPictureDialog::showForDevice(currentDevice(), this); });
+	ui->ptzToolbar->addAction(pictureAction);
+	noticeLabel = new QLabel(this);
+	noticeLabel->setWordWrap(true);
+	noticeLabel->setTextFormat(Qt::RichText);
+	noticeLabel->hide();
+	if (layout())
+		layout()->addWidget(noticeLabel);
+	noticeTimer.setSingleShot(true);
+	connect(&noticeTimer, &QTimer::timeout, noticeLabel, &QWidget::hide);
+	connect(noticeLabel, &QLabel::linkActivated, this, [this](const QString &link) {
+		if (link == "undo" && notice_ptz && notice_preset >= 0)
+			notice_ptz->undoAutosave(notice_preset);
+		noticeLabel->hide();
+	});
 
 	LoadConfig();
 
@@ -551,6 +588,7 @@ void PTZControls::SaveConfig()
 
 	obs_data_set_bool(savedata, "live_moves_disabled", liveMoveLockEnabled());
 	obs_data_set_bool(savedata, "autoselect_enabled", autoselectEnabled());
+	obs_data_set_bool(savedata, "operator_mode", operatorMode());
 	obs_data_set_bool(savedata, "speed_ramp_enabled", speedRampEnabled());
 	obs_data_set_bool(savedata, "onscreen_joystick_enabled", ui->pantiltStack->currentIndex() != 0);
 	obs_data_set_bool(savedata, "joystick_enable", m_joystick_enable);
@@ -630,6 +668,7 @@ void PTZControls::LoadConfig()
 
 	live_move_lock_enabled = obs_data_get_bool(loaddata, "live_moves_disabled");
 	autoselect_enabled = obs_data_get_bool(loaddata, "autoselect_enabled");
+	setOperatorMode(obs_data_get_bool(loaddata, "operator_mode"));
 	speed_ramp_enabled = obs_data_get_bool(loaddata, "speed_ramp_enabled");
 	ui->pantiltStack->setCurrentIndex(obs_data_get_bool(loaddata, "onscreen_joystick_enabled") ? 1 : 0);
 	m_joystick_enable = obs_data_get_bool(loaddata, "joystick_enable");
@@ -987,6 +1026,7 @@ void PTZControls::currentChanged(QModelIndex current, QModelIndex previous)
 			connect(selectionModel, &QItemSelectionModel::currentChanged, this,
 				&PTZControls::presetUpdateActions);
 		connect(ptz, &PTZDevice::settingsChanged, this, &PTZControls::settingsChanged);
+		connect(ptz, &PTZDevice::presetAutosaved, this, &PTZControls::onPresetAutosaved);
 		settingsChanged();
 	}
 
@@ -1064,14 +1104,64 @@ void PTZControls::on_presetListView_customContextMenuRequested(const QPoint &pos
 	QPoint globalpos = ui->presetListView->mapToGlobal(pos);
 	QModelIndex index = ui->presetListView->indexAt(pos);
 	QMenu presetContext;
+	PTZDevice *ptz = currentDevice();
+	int preset_id = presetIndexToId(index);
+	QAction *rememberAction = nullptr, *autosaveAction = nullptr, *undoAction = nullptr;
+	QAction *lutAction = nullptr, *lutClearAction = nullptr, *calibrateAction = nullptr;
 	if (index.isValid()) {
 		presetContext.addAction(ui->actionPresetRename);
 		presetContext.addAction(ui->actionPresetSave);
 		presetContext.addAction(ui->actionPresetClear);
 		presetContext.addAction(ui->actionPresetRemove);
+		if (ptz && preset_id >= 0) {
+			presetContext.addSeparator();
+			if (!ptz->pictureControls().isEmpty()) {
+				rememberAction = presetContext.addAction(obs_module_text("PTZ.Preset.RememberPicture"));
+				rememberAction->setCheckable(true);
+				rememberAction->setChecked(ptz->presetRemembersPicture(preset_id));
+				rememberAction->setToolTip(obs_module_text("PTZ.Preset.RememberPicture.Tooltip"));
+			}
+			if (ptz->autosaveEnabled()) {
+				autosaveAction = presetContext.addAction(obs_module_text("PTZ.Preset.Autosave"));
+				autosaveAction->setCheckable(true);
+				autosaveAction->setChecked(ptz->presetAutosaveAllowed(preset_id));
+			}
+			if (ptz->canUndoAutosave(preset_id))
+				undoAction = presetContext.addAction(obs_module_text("PTZ.Preset.UndoAutosave"));
+			QString lut = ptz->presetLut(preset_id);
+			lutAction = presetContext.addAction(
+				lut.isEmpty() ? QString(obs_module_text("PTZ.Preset.SetLut"))
+					      : QString(obs_module_text("PTZ.Preset.ChangeLut")).arg(QFileInfo(lut).fileName()));
+			if (!lut.isEmpty())
+				lutClearAction = presetContext.addAction(obs_module_text("PTZ.Preset.ClearLut"));
+			if (!ptz->calibrateUrl().isEmpty())
+				calibrateAction = presetContext.addAction(obs_module_text("PTZ.Preset.Calibrate"));
+		}
 	}
 	presetContext.addAction(ui->actionPresetAdd);
-	presetContext.exec(globalpos);
+	QAction *action = presetContext.exec(globalpos);
+	if (!action || !ptz || preset_id < 0)
+		return;
+	if (action == rememberAction) {
+		ptz->setPresetRemembersPicture(preset_id, rememberAction->isChecked());
+	} else if (action == autosaveAction) {
+		ptz->setPresetAutosaveAllowed(preset_id, autosaveAction->isChecked());
+	} else if (action == undoAction) {
+		ptz->undoAutosave(preset_id);
+	} else if (action == lutAction) {
+		QString start = ptz->presetLut(preset_id);
+		if (start.isEmpty())
+			start = ptz->lutDefaultPath();
+		QString file = QFileDialog::getOpenFileName(this, obs_module_text("PTZ.Preset.SetLut"), start,
+							    "LUT (*.cube *.png);;All files (*.*)");
+		if (!file.isEmpty())
+			ptz->setPresetLut(preset_id, file);
+	} else if (action == lutClearAction) {
+		ptz->setPresetLut(preset_id, QString());
+	} else if (action == calibrateAction) {
+		openCalibrate(ptz, preset_id);
+	}
+	SaveConfig();
 }
 
 void PTZControls::on_cameraList_customContextMenuRequested(const QPoint &pos)
@@ -1110,12 +1200,38 @@ void PTZControls::on_cameraList_customContextMenuRequested(const QPoint &pos)
 		blockliveAction->setChecked(liveMoveLockEnabled());
 		connect(blockliveAction, &QAction::toggled, this, &PTZControls::setLiveMoveLockEnabled);
 	}
+	QAction *operatorAction = context.addAction(obs_module_text("PTZ.Dock.OperatorMode"));
+	operatorAction->setCheckable(true);
+	operatorAction->setChecked(operatorMode());
+	operatorAction->setToolTip(obs_module_text("PTZ.Dock.OperatorMode.Tooltip"));
+	connect(operatorAction, &QAction::toggled, this, &PTZControls::setOperatorMode);
+
+	PTZDevice *ptz = ptzDeviceList.getDevice(index);
+	QAction *pictureMenuAction = nullptr, *restoreAction = nullptr, *checkAction = nullptr, *calibrateAction = nullptr;
+	if (ptz) {
+		context.addSeparator();
+		pictureMenuAction = context.addAction(obs_module_text("PTZ.Picture.Button.Tooltip"));
+		if (!ptz->hallProfile().isEmpty()) {
+			restoreAction = context.addAction(obs_module_text("PTZ.Picture.RestoreHall"));
+			checkAction = context.addAction(obs_module_text("PTZ.Picture.Check"));
+		}
+		if (!ptz->calibrateUrl().isEmpty())
+			calibrateAction = context.addAction(obs_module_text("PTZ.Dock.Calibrate"));
+	}
 	context.addAction(ui->actionProperties);
 	QAction *action = context.exec(globalpos);
 
 	if (action == nullptr)
 		return;
-	if (action == powerAction) {
+	if (action == pictureMenuAction) {
+		PTZPictureDialog::showForDevice(ptz, this);
+	} else if (action == restoreAction) {
+		ptz->applyPicture(ptz->hallProfile());
+	} else if (action == checkAction) {
+		runDriftCheck(false);
+	} else if (action == calibrateAction) {
+		openCalibrate(ptz, ptz->lastRecalledPreset());
+	} else if (action == powerAction) {
 		calldata cd = {};
 		calldata_set_bool(&cd, "power_on", !power_on);
 		ptzDeviceList.callDevice(index, "ptz_set", &cd);
@@ -1334,4 +1450,122 @@ bool PTZDeviceListDelegate::helpEvent(QHelpEvent *event, QAbstractItemView *view
 	}
 
 	return QStyledItemDelegate::helpEvent(event, view, option, index);
+}
+
+/*
+ * Hall additions
+ */
+PTZDevice *PTZControls::currentDevice()
+{
+	return ptzDeviceList.getDevice(ui->cameraList->currentIndex());
+}
+
+void PTZControls::setOperatorMode(bool enable)
+{
+	operator_mode = enable;
+	/* Operators pick shots by scene; the preset list stays available to
+	 * whoever sets things up by turning operator mode off */
+	ui->presetListView->setVisible(!enable);
+	ui->actionPresetAdd->setVisible(!enable);
+	ui->actionPresetMoveUp->setVisible(!enable);
+	ui->actionPresetMoveDown->setVisible(!enable);
+}
+
+void PTZControls::showNotice(const QString &html)
+{
+	noticeLabel->setText(html);
+	noticeLabel->show();
+	noticeTimer.start(10000);
+}
+
+void PTZControls::onPresetAutosaved(int preset_id)
+{
+	auto ptz = qobject_cast<PTZDevice *>(sender());
+	if (!ptz)
+		return;
+	notice_ptz = ptz;
+	notice_preset = preset_id;
+	QString name = ptz->presetName(preset_id).toHtmlEscaped();
+	QString text = QString(obs_module_text("PTZ.Notice.Autosaved")).arg(name);
+	if (ptz->canUndoAutosave(preset_id))
+		text += QString(" <a href=\"undo\">%1</a>").arg(obs_module_text("PTZ.Notice.Undo"));
+	showNotice(text);
+}
+
+void PTZControls::openCalibrate(PTZDevice *ptz, int preset_id)
+{
+	if (!ptz || ptz->calibrateUrl().isEmpty())
+		return;
+	QUrl url(ptz->calibrateUrl());
+	/* Tell the colour app which camera and shot this is, so it can send
+	 * the finished LUT back to the right place */
+	QUrlQuery q(url);
+	q.addQueryItem("obs_camera", ptz->objectName());
+	if (preset_id >= 0) {
+		q.addQueryItem("obs_preset", QString::number(preset_id));
+		q.addQueryItem("obs_preset_name", ptz->presetName(preset_id));
+	}
+	url.setQuery(q);
+	QDesktopServices::openUrl(url);
+}
+
+void PTZControls::runDriftCheck(bool quiet_when_clean)
+{
+	QList<QPointer<PTZDevice>> devices;
+	for (auto name : ptzDeviceList.getDeviceNames()) {
+		PTZDevice *ptz = ptzDeviceList.getDeviceByName(name);
+		if (ptz && !ptz->expectedPicture().isEmpty() && !ptz->pictureControls().isEmpty()) {
+			ptz->refreshPicture();
+			devices << ptz;
+		}
+	}
+	if (devices.isEmpty()) {
+		if (!quiet_when_clean)
+			QMessageBox::information(this, obs_module_text("PTZ.Drift.Title"),
+						 obs_module_text("PTZ.Picture.NoProfile"));
+		return;
+	}
+	/* Give the cameras a moment to answer, then compare */
+	QTimer::singleShot(3000, this, [this, devices, quiet_when_clean]() {
+		QStringList report;
+		QList<QPointer<PTZDevice>> drifted;
+		for (auto ptz : devices) {
+			if (!ptz)
+				continue;
+			auto drift = ptz->pictureDrift();
+			if (drift.isEmpty())
+				continue;
+			drifted << ptz;
+			QString source;
+			ptz->expectedPicture(&source);
+			QString heading = source.isEmpty() ? ptz->objectName()
+							   : QString("%1 (%2)").arg(ptz->objectName(), source);
+			report << "<b>" + heading.toHtmlEscaped() + "</b>";
+			for (const auto &d : drift)
+				report << QString("&nbsp;&nbsp;%1: %2 → %3")
+						  .arg(d.label.toHtmlEscaped(), d.actual.toHtmlEscaped(),
+						       d.expected.toHtmlEscaped());
+		}
+		if (drifted.isEmpty()) {
+			if (!quiet_when_clean)
+				QMessageBox::information(this, obs_module_text("PTZ.Drift.Title"),
+							 obs_module_text("PTZ.Picture.NoDrift"));
+			return;
+		}
+		auto box = new QMessageBox(QMessageBox::Warning, obs_module_text("PTZ.Drift.Title"),
+					   QString(obs_module_text("PTZ.Drift.Text")).arg(report.join("<br>")),
+					   QMessageBox::NoButton, this);
+		box->setTextFormat(Qt::RichText);
+		auto fix = box->addButton(obs_module_text("PTZ.Drift.Fix"), QMessageBox::AcceptRole);
+		box->addButton(obs_module_text("PTZ.Drift.Ignore"), QMessageBox::RejectRole);
+		box->setAttribute(Qt::WA_DeleteOnClose);
+		connect(box, &QMessageBox::buttonClicked, this, [fix, drifted](QAbstractButton *b) {
+			if (b != static_cast<QAbstractButton *>(fix))
+				return;
+			for (auto ptz : drifted)
+				if (ptz)
+					ptz->applyPicture(ptz->expectedPicture());
+		});
+		box->open();
+	});
 }

@@ -760,8 +760,15 @@ void PTZVisca::receive(const QByteArray &msg)
 
 		active_cmd[slot] = std::nullopt;
 		break;
-	case VISCA_RESPONSE_ERROR:
+	case VISCA_RESPONSE_ERROR: {
 		timeout_timer.stop();
+		/* Remember which command failed so a picture setting can try
+		 * its alternative opcode */
+		QByteArray failed;
+		if (slot != 0 && active_cmd[slot].has_value())
+			failed = active_cmd[slot]->cmd;
+		else if (active_cmd[0].has_value())
+			failed = active_cmd[0]->cmd;
 		/* This command failed, don't generate it again */
 		if (active_cmd[0].has_value()) {
 			for (auto rslt : active_cmd[0].value().results)
@@ -770,7 +777,10 @@ void PTZVisca::receive(const QByteArray &msg)
 		ptz_debug("rx error: %s", msg.toHex(':').data());
 		active_cmd[0] = std::nullopt;
 		active_cmd[slot] = std::nullopt;
+		if (!failed.isEmpty())
+			picCommandFailed(failed);
 		break;
+	}
 	default:
 		ptz_debug("rx unknown: %s", msg.toHex(':').data());
 		break;
@@ -912,4 +922,42 @@ void PTZVisca::memory_set(int i)
 void PTZVisca::memory_recall(int i)
 {
 	send(VISCA_CAM_Memory_Recall, {i});
+}
+
+/* Position read back and restore, used to undo a preset autosave */
+QVariantMap PTZVisca::currentPosition() const
+{
+	const char *keys[] = {"pan_pos", "tilt_pos", "zoom_pos"};
+	QVariantMap pos;
+	for (auto k : keys) {
+		if (!obs_data_has_user_value(settings, k))
+			return {};
+		pos[k] = (int)obs_data_get_int(settings, k);
+	}
+	bool af = obs_data_get_bool(settings, "focus_af_enabled");
+	pos["focus_af_enabled"] = af;
+	if (!af && obs_data_has_user_value(settings, "focus_pos"))
+		pos["focus_pos"] = (int)obs_data_get_int(settings, "focus_pos");
+	return pos;
+}
+
+void PTZVisca::restorePosition(const QVariantMap &pos)
+{
+	if (!pos.contains("pan_pos") || !pos.contains("zoom_pos"))
+		return;
+	send(VISCA_PanTilt_drive_abs, {0x18, 0x14, pos["pan_pos"].toInt(), pos["tilt_pos"].toInt()});
+	send(VISCA_CAM_Zoom_Direct, {pos["zoom_pos"].toInt()});
+	if (!pos["focus_af_enabled"].toBool() && pos.contains("focus_pos"))
+		send(VISCA_CAM_FocusPos, {pos["focus_pos"].toInt()});
+}
+
+void PTZVisca::requestPositionUpdate()
+{
+	/* Ask directly rather than through the block inquiries, which not
+	 * every camera supports */
+	pending_cmds += VISCA_PanTilt_PosInq;
+	pending_cmds += VISCA_CAM_ZoomPosInq;
+	if (!obs_data_get_bool(settings, "focus_af_enabled"))
+		pending_cmds += VISCA_CAM_FocusPosInq;
+	send_pending();
 }

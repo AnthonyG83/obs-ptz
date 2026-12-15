@@ -68,6 +68,19 @@ PTZDevice::PTZDevice(OBSData config) : QObject()
 	obs_data_release(statistics);
 	obs_data_set_obj(settings, "statistics", statistics);
 	stale_settings = {"pan_pos", "tilt_pos", "zoom_pos", "focus_pos"};
+
+	autosave_timer.setSingleShot(true);
+	connect(&autosave_timer, &QTimer::timeout, this, &PTZDevice::onAutosaveTimeout);
+	delayed_recall_timer.setSingleShot(true);
+	connect(&delayed_recall_timer, &QTimer::timeout, this, [this]() {
+		if (delayed_recall_preset >= 0)
+			presetRecallNow(delayed_recall_preset);
+	});
+	connect(&position_timer, &QTimer::timeout, this, &PTZDevice::onPositionTimer);
+	connect(&fade_anim_timer, &QTimer::timeout, this, &PTZDevice::fadeStep);
+	fade_safety_timer.setSingleShot(true);
+	connect(&fade_safety_timer, &QTimer::timeout, this, &PTZDevice::fadeIn);
+
 	ptzDeviceList.add(this);
 }
 
@@ -138,6 +151,7 @@ void PTZDevice::pantilt(double pan, double tilt)
 	tilt_speed = tilt;
 	pantilt_changed = true;
 	do_update();
+	userMoved(pan_speed != 0 || tilt_speed != 0 || zoom_speed != 0 || focus_speed != 0);
 }
 
 void PTZDevice::zoom(double speed)
@@ -148,6 +162,7 @@ void PTZDevice::zoom(double speed)
 	zoom_speed = speed;
 	zoom_changed = true;
 	do_update();
+	userMoved(pan_speed != 0 || tilt_speed != 0 || zoom_speed != 0 || focus_speed != 0);
 }
 
 void PTZDevice::focus(double speed)
@@ -158,6 +173,7 @@ void PTZDevice::focus(double speed)
 	focus_speed = speed;
 	focus_changed = true;
 	do_update();
+	userMoved(pan_speed != 0 || tilt_speed != 0 || zoom_speed != 0 || focus_speed != 0);
 }
 
 void PTZDevice::move(calldata_t *cd)
@@ -186,6 +202,7 @@ void PTZDevice::move_abs(calldata_t *cd)
 
 	if (calldata_get_float(cd, "focus", &f))
 		QMetaObject::invokeMethod(this, "focus_abs", Q_ARG(double, f));
+	QMetaObject::invokeMethod(this, [this]() { userMoved(false); });
 }
 
 void PTZDevice::move_rel(calldata_t *cd)
@@ -194,6 +211,7 @@ void PTZDevice::move_rel(calldata_t *cd)
 
 	if (calldata_get_float(cd, "pan", &p) + calldata_get_float(cd, "tilt", &t))
 		QMetaObject::invokeMethod(this, "pantilt_rel", Q_ARG(double, p), Q_ARG(double, t));
+	QMetaObject::invokeMethod(this, [this]() { userMoved(false); });
 }
 
 void PTZDevice::get(calldata_t *cd) const
@@ -224,14 +242,25 @@ void PTZDevice::preset_save(calldata_t *cd)
 {
 	long long id;
 	if (calldata_get_int(cd, "preset_id", &id))
-		QMetaObject::invokeMethod(this, "memory_set", Q_ARG(int, id));
+		QMetaObject::invokeMethod(this, "presetSaveNow", Q_ARG(int, (int)id));
 }
 
 void PTZDevice::preset_recall(calldata_t *cd)
 {
 	long long id;
-	if (calldata_get_int(cd, "preset_id", &id))
-		QMetaObject::invokeMethod(this, "memory_recall", Q_ARG(int, id));
+	if (!calldata_get_int(cd, "preset_id", &id))
+		return;
+	/* Optional: wait before moving, e.g. so a scene transition finishes
+	 * on the old shot before the camera starts to move */
+	long long delay_ms = 0;
+	bool add_transition = false;
+	calldata_get_int(cd, "delay_ms", &delay_ms);
+	calldata_get_bool(cd, "delay_add_transition", &add_transition);
+	if (delay_ms > 0 || add_transition)
+		QMetaObject::invokeMethod(this, "presetRecallDelayed", Q_ARG(int, (int)id), Q_ARG(int, (int)delay_ms),
+					  Q_ARG(bool, add_transition));
+	else
+		QMetaObject::invokeMethod(this, "presetRecallNow", Q_ARG(int, (int)id));
 }
 
 void PTZDevice::preset_clear(calldata_t *cd)
@@ -251,6 +280,12 @@ void PTZDevice::getDefaults(OBSData config) const
 	obs_data_set_default_bool(config, "tilt_invert", false);
 	obs_data_set_default_bool(config, "zoom_invert", false);
 	obs_data_set_default_bool(config, "focus_invert", false);
+	obs_data_set_default_bool(config, "autosave_enabled", false);
+	obs_data_set_default_int(config, "autosave_delay_s", 3);
+	obs_data_set_default_bool(config, "fade_enabled", false);
+	obs_data_set_default_int(config, "fade_ms", 500);
+	obs_data_set_default_int(config, "fade_timeout_s", 10);
+	obs_data_set_default_string(config, "calibrate_url", "http://localhost:8080/#/setup");
 }
 
 void PTZDevice::update(OBSData config)
@@ -273,6 +308,21 @@ void PTZDevice::update(OBSData config)
 	tilt_invert = obs_data_get_bool(config, "tilt_invert");
 	zoom_invert = obs_data_get_bool(config, "zoom_invert");
 	focus_invert = obs_data_get_bool(config, "focus_invert");
+
+	/* Hall additions. The settings dialog passes back what save() wrote,
+	 * so only replace the profile when the config actually carries one */
+	if (obs_data_has_user_value(config, "hall_profile_json"))
+		hall_profile = ptz_picture_from_json(obs_data_get_string(config, "hall_profile_json"));
+	lut_filter_name = QString(obs_data_get_string(config, "lut_filter_name")).trimmed();
+	lut_default_path = obs_data_get_string(config, "lut_default_path");
+	calibrate_url = QString(obs_data_get_string(config, "calibrate_url")).trimmed();
+	autosave_enabled = obs_data_get_bool(config, "autosave_enabled");
+	autosave_delay_ms = (int)std::clamp<long long>(obs_data_get_int(config, "autosave_delay_s"), 1, 60) * 1000;
+	if (!autosave_enabled)
+		autosave_timer.stop();
+	fade_enabled = obs_data_get_bool(config, "fade_enabled");
+	fade_ms = (int)std::clamp<long long>(obs_data_get_int(config, "fade_ms"), 0, 5000);
+	fade_timeout_ms = (int)std::clamp<long long>(obs_data_get_int(config, "fade_timeout_s"), 2, 60) * 1000;
 }
 
 void PTZDevice::save(OBSData config) const
@@ -291,6 +341,16 @@ void PTZDevice::save(OBSData config) const
 
 	OBSDataArrayAutoRelease preset_array = m_presetsModel.savePresets();
 	obs_data_set_array(config, "presets", preset_array);
+
+	obs_data_set_string(config, "hall_profile_json", QT_TO_UTF8(ptz_picture_to_json(hall_profile)));
+	obs_data_set_string(config, "lut_filter_name", QT_TO_UTF8(lut_filter_name));
+	obs_data_set_string(config, "lut_default_path", QT_TO_UTF8(lut_default_path));
+	obs_data_set_string(config, "calibrate_url", QT_TO_UTF8(calibrate_url));
+	obs_data_set_bool(config, "autosave_enabled", autosave_enabled);
+	obs_data_set_int(config, "autosave_delay_s", autosave_delay_ms / 1000);
+	obs_data_set_bool(config, "fade_enabled", fade_enabled);
+	obs_data_set_int(config, "fade_ms", fade_ms);
+	obs_data_set_int(config, "fade_timeout_s", fade_timeout_ms / 1000);
 }
 
 obs_properties_t *PTZDevice::get_obs_properties()
@@ -338,6 +398,23 @@ obs_properties_t *PTZDevice::get_obs_properties()
 	obs_properties_add_float_slider(speed, "focus_speed_max", obs_module_text("PTZ.Device.FocusMaxSpeed"), 0.1, 1.0,
 					1.0 / 1024);
 	obs_properties_add_bool(speed, "focus_invert", obs_module_text("PTZ.Device.FocusInvertAxis"));
+
+	/* Hall additions */
+	auto hall = obs_properties_create();
+	obs_properties_add_group(rtn_props, "hall", obs_module_text("PTZ.Hall.Group"), OBS_GROUP_NORMAL, hall);
+	auto p = obs_properties_add_bool(hall, "autosave_enabled", obs_module_text("PTZ.Hall.Autosave"));
+	obs_property_set_long_description(p, obs_module_text("PTZ.Hall.Autosave.Tooltip"));
+	obs_properties_add_int_slider(hall, "autosave_delay_s", obs_module_text("PTZ.Hall.AutosaveDelay"), 1, 30, 1);
+	p = obs_properties_add_bool(hall, "fade_enabled", obs_module_text("PTZ.Hall.Fade"));
+	obs_property_set_long_description(p, obs_module_text("PTZ.Hall.Fade.Tooltip"));
+	obs_properties_add_int_slider(hall, "fade_ms", obs_module_text("PTZ.Hall.FadeTime"), 0, 2000, 50);
+	obs_properties_add_int_slider(hall, "fade_timeout_s", obs_module_text("PTZ.Hall.FadeTimeout"), 2, 30, 1);
+	p = obs_properties_add_text(hall, "lut_filter_name", obs_module_text("PTZ.Hall.LutFilter"), OBS_TEXT_DEFAULT);
+	obs_property_set_long_description(p, obs_module_text("PTZ.Hall.LutFilter.Tooltip"));
+	obs_properties_add_path(hall, "lut_default_path", obs_module_text("PTZ.Hall.LutDefault"), OBS_PATH_FILE,
+				"LUT (*.cube *.png);;All files (*.*)", nullptr);
+	p = obs_properties_add_text(hall, "calibrate_url", obs_module_text("PTZ.Hall.CalibrateUrl"), OBS_TEXT_DEFAULT);
+	obs_property_set_long_description(p, obs_module_text("PTZ.Hall.CalibrateUrl.Tooltip"));
 
 	return rtn_props;
 }

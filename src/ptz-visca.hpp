@@ -58,6 +58,18 @@ protected:
 	void scan_commands();
 	void write_replies_to_log();
 
+	/* Picture settings (ptz-visca-picture.cpp). Several cameras answer
+	 * some of these on different opcodes, so each control has a list of
+	 * alternatives and moves to the next one when the camera rejects it */
+	QMap<QString, int> pic_set_alt;
+	QMap<QString, int> pic_inq_alt;
+	QMap<QString, int> pic_last_value;
+	QSet<QString> pic_unreadable;
+	QSet<QString> pic_unsupported;
+	void picSend(const QString &key, int value);
+	void picInquire(const QString &key);
+	void picCommandFailed(const QByteArray &cmd);
+
 protected slots:
 	void receive(const QByteArray &msg);
 	void get(calldata_t *cd) const override;
@@ -83,4 +95,11 @@ public:
 	void memory_reset(int i) override;
 	void memory_set(int i) override;
 	void memory_recall(int i) override;
+
+	QList<PTZPictureControl> pictureControls() const override;
+	void setPictureValue(const QString &key, int value) override;
+	void refreshPicture() override;
+	QVariantMap currentPosition() const override;
+	void restorePosition(const QVariantMap &pos) override;
+	void requestPositionUpdate() override;
 };

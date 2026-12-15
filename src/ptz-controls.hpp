@@ -8,6 +8,8 @@
 
 #include "ptz.h"
 #include <QTimer>
+#include <QPointer>
+#include <QLabel>
 #include <QStyledItemDelegate>
 #include <obs.hpp>
 #if defined(ENABLE_JOYSTICK)
@@ -48,6 +50,18 @@ private:
 	bool live_move_lock_enabled = true;
 	bool autoselect_enabled = false;
 	bool speed_ramp_enabled = false;
+	bool operator_mode = false;
+
+	/* Hall additions */
+	QAction *pictureAction = nullptr;
+	QLabel *noticeLabel = nullptr;
+	QTimer noticeTimer;
+	QPointer<PTZDevice> notice_ptz;
+	int notice_preset = -1;
+	void showNotice(const QString &html);
+	void runDriftCheck(bool quiet_when_clean);
+	PTZDevice *currentDevice();
+	void openCalibrate(PTZDevice *ptz, int preset_id);
 
 	// Current status
 	double pan_speed = 0.0;
@@ -200,7 +214,11 @@ public:
 	bool speedRampEnabled() { return speed_ramp_enabled; };
 	static PTZControls *getInstance() { return instance; };
 
+	bool operatorMode() { return operator_mode; };
+
 public slots:
+	void setOperatorMode(bool enable);
+	void onPresetAutosaved(int preset_id);
 	void setAutoselectEnabled(bool enable);
 	void setLiveMoveLockEnabled(bool enable);
 	void setSpeedRampEnabled(bool enable);
