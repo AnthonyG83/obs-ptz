@@ -34,6 +34,8 @@ void obs_module_post_load(void)
 
 void obs_module_unload()
 {
+	/* Refuse websocket requests before the devices go away */
+	ptz_websocket_unregister();
 	ptz_unload_devices();
 	blog(LOG_INFO, "plugin unloaded");
 }

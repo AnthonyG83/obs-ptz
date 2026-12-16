@@ -59,6 +59,18 @@ protected:
 	QSet<QString> stale_settings;
 	void incrementStatistic(const char *name);
 
+	/* Picture values sent to the camera and not yet confirmed, the count
+	 * of finished picture refreshes, and the controls the last refresh
+	 * got no answer for before it timed out */
+	QMap<QString, int> pic_pending;
+	quint64 picture_epoch = 0;
+	QStringList picture_unanswered;
+	void finishPictureRefresh(const QStringList &unanswered = {})
+	{
+		picture_unanswered = unanswered;
+		emit pictureRefreshed(++picture_epoch);
+	}
+
 	// Each PTZ device has a proc handler so methods can be called
 	// from other plugins
 	proc_handler_t *handler = nullptr;
@@ -67,6 +79,7 @@ protected:
 	QVariantMap hall_profile;
 	QString lut_filter_name;
 	QString lut_default_path;
+	bool lut_config_loaded = false;
 	QString calibrate_url;
 	bool autosave_enabled = false;
 	int autosave_delay_ms = 3000;
@@ -87,7 +100,7 @@ protected:
 	bool fade_enabled = false;
 	int fade_ms = 500;
 	int fade_timeout_ms = 2000;
-	int fade_state = 0; /* 0 idle, 1 fading out, 2 black and moving, 3 fading in */
+	int fade_state = 0;      /* 0 idle, 1 fading out, 2 black and moving, 3 fading in */
 	double fade_level = 0.0; /* 0 = picture, 1 = black */
 	int fade_pending_preset = -1;
 	QTimer fade_anim_timer;
@@ -100,7 +113,8 @@ protected:
 	void doPresetRecall(int preset_id);
 	void userMoved(bool moving);
 	void startPositionCapture(int preset_id);
-	void applyPresetLut(int preset_id);
+	void applyPresetLut(int preset_id, const QString &old_preset_lut = QString());
+	void updateLutConfig(const QString &filter_name, const QString &default_path);
 	void onAutosaveTimeout();
 	void onPositionTimer();
 
@@ -110,6 +124,8 @@ signals:
 	void presetRecalled(int preset_id);
 	void moveFinished(int preset_id);
 	void presetAutosaved(int preset_id);
+	/* A picture refresh finished: every inquiry answered, or it timed out */
+	void pictureRefreshed(quint64 epoch);
 
 public:
 	~PTZDevice();
@@ -213,8 +229,17 @@ public:
 	PTZPresetListModel *presets() { return &m_presetsModel; }
 
 	/* Picture settings. Drivers that support them override the three
-	 * virtual methods; values are the camera's raw codes and are kept in
-	 * settings under "pic_<key>" */
+	 * virtual methods; values are the camera's raw codes. What the camera
+	 * has confirmed (an inquiry reply or a completed set command) is kept
+	 * in settings under "pic_<key>"; a value sent but not yet confirmed is
+	 * pending. pictureValue()/currentPicture() return the confirmed value
+	 * and fall back to the pending one.
+	 *
+	 * refreshPicture() asks the camera for every value. When all replies
+	 * are in, or after a timeout, the picture epoch goes up and
+	 * pictureRefreshed(epoch) is emitted. pictureUnanswered() then lists
+	 * the controls whose value may be old because the refresh timed out
+	 * before the camera answered them (empty when it finished in time). */
 	virtual QList<PTZPictureControl> pictureControls() const { return {}; }
 	virtual void setPictureValue(const QString &key, int value)
 	{
@@ -223,6 +248,15 @@ public:
 	}
 	virtual void refreshPicture() {}
 	std::optional<int> pictureValue(const QString &key) const;
+	std::optional<int> pendingPictureValue(const QString &key) const
+	{
+		auto it = pic_pending.constFind(key);
+		if (it == pic_pending.cend())
+			return std::nullopt;
+		return *it;
+	}
+	quint64 pictureEpoch() const { return picture_epoch; }
+	QStringList pictureUnanswered() const { return picture_unanswered; }
 	QVariantMap currentPicture() const;
 	void applyPicture(const QVariantMap &picture);
 	QVariantMap hallProfile() const { return hall_profile; }

@@ -9,6 +9,7 @@
  */
 
 #include <QDateTime>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <obs.hpp>
@@ -30,9 +31,10 @@ static QVariantMap json_to_variant(const QString &json)
 
 std::optional<int> PTZDevice::pictureValue(const QString &key) const
 {
+	/* The camera-confirmed value when known, else the one sent to it */
 	QByteArray name = ("pic_" + key).toUtf8();
 	if (!obs_data_has_user_value(settings, name.constData()))
-		return std::nullopt;
+		return pendingPictureValue(key);
 	return (int)obs_data_get_int(settings, name.constData());
 }
 
@@ -111,11 +113,14 @@ QString PTZDevice::presetLut(int preset_id)
 
 void PTZDevice::setPresetLut(int preset_id, const QString &path)
 {
+	/* Read the old path first: once the model is updated it is gone, and
+	 * clearing needs it to recognise the LUT as this plugin's */
+	QString old_path = presetLut(preset_id);
 	QVariantMap m;
 	m["lut_path"] = path;
 	m_presetsModel.updatePreset(preset_id, m);
 	if (preset_id == last_recalled_preset)
-		applyPresetLut(preset_id);
+		applyPresetLut(preset_id, old_path);
 }
 
 void PTZDevice::setLutDefaultPath(const QString &path)
@@ -186,23 +191,115 @@ obs_source_t *PTZDevice::findLutFilter() const
 	return found;
 }
 
-void PTZDevice::applyPresetLut(int preset_id)
+/* Private keys kept in the Apply LUT filter's settings: the path this
+ * plugin last loaded and that file's modification time and size. They let a
+ * LUT rewritten at the same path be reloaded, and stop a LUT the user picked
+ * by hand in the filter from being cleared */
+static const char *lut_key_managed_path = "ptz_hall_lut_path";
+static const char *lut_key_mtime = "ptz_hall_lut_mtime";
+static const char *lut_key_size = "ptz_hall_lut_size";
+
+static void clear_lut_filter(obs_source_t *filter)
+{
+	OBSDataAutoRelease change = obs_data_create();
+	obs_data_set_string(change, "image_path", "");
+	obs_data_set_string(change, lut_key_managed_path, "");
+	obs_data_set_int(change, lut_key_mtime, 0);
+	obs_data_set_int(change, lut_key_size, 0);
+	obs_source_update(filter, change);
+	blog(LOG_INFO, "[obs-ptz] LUT cleared on filter '%s'", obs_source_get_name(filter));
+}
+
+void PTZDevice::updateLutConfig(const QString &filter_name, const QString &default_path)
+{
+	bool first = !lut_config_loaded;
+	lut_config_loaded = true;
+	bool name_changed = filter_name != lut_filter_name;
+	bool default_changed = default_path != lut_default_path;
+	if (first || (!name_changed && !default_changed)) {
+		/* Loading the config, or nothing changed: leave the filters as
+		 * they are */
+		lut_filter_name = filter_name;
+		lut_default_path = default_path;
+		return;
+	}
+
+	if (name_changed) {
+		/* The LUT moves to another filter: take it off the old one if this
+		 * plugin put it there (or the old filter was named for this plugin)
+		 * so two filters do not both correct the picture */
+		OBSSourceAutoRelease old_filter = findLutFilter();
+		bool old_named = !lut_filter_name.isEmpty();
+		lut_filter_name = filter_name;
+		lut_default_path = default_path;
+		OBSSourceAutoRelease new_filter = findLutFilter();
+		if (old_filter && old_filter.Get() != new_filter.Get()) {
+			OBSDataAutoRelease fs = obs_source_get_settings(old_filter);
+			const char *current = obs_data_get_string(fs, "image_path");
+			const char *managed = obs_data_get_string(fs, lut_key_managed_path);
+			if (*current && (old_named || strcmp(current, managed) == 0))
+				clear_lut_filter(old_filter);
+		}
+	} else {
+		lut_default_path = default_path;
+	}
+
+	/* Re-apply so a changed or cleared default, or a newly named filter,
+	 * takes effect now rather than at the next recall. With nothing
+	 * recalled and no default there is nothing to put in a new filter */
+	if (last_recalled_preset >= 0 || !lut_default_path.isEmpty() || default_changed)
+		applyPresetLut(last_recalled_preset);
+}
+
+void PTZDevice::applyPresetLut(int preset_id, const QString &old_preset_lut)
 {
 	QString path = preset_id >= 0 ? presetLut(preset_id) : QString();
 	if (path.isEmpty())
 		path = lut_default_path;
-	if (path.isEmpty())
-		return;
 	OBSSourceAutoRelease filter = findLutFilter();
 	if (!filter) {
-		ptz_info("no Apply LUT filter found on source '%s'", QT_TO_UTF8(objectName()));
+		if (!path.isEmpty())
+			ptz_info("no Apply LUT filter found on source '%s'", QT_TO_UTF8(objectName()));
 		return;
 	}
 	OBSDataAutoRelease fs = obs_source_get_settings(filter);
-	if (QString(obs_data_get_string(fs, "image_path")) == path)
+	QString current = QString::fromUtf8(obs_data_get_string(fs, "image_path"));
+	QString managed = QString::fromUtf8(obs_data_get_string(fs, lut_key_managed_path));
+
+	if (path.isEmpty()) {
+		/* No LUT for this shot and no default: turn the correction off so
+		 * the previous shot's LUT does not stay on. An empty image_path makes
+		 * the clut filter pass the picture through untouched. Only clear a
+		 * LUT this plugin loaded (or any LUT in a filter named for this
+		 * plugin in the camera settings); one chosen by hand in a filter
+		 * found by type is kept. Matching a preset's LUT, or the LUT the
+		 * caller just removed from this preset, covers filters set up by
+		 * older builds that did not record the managed path */
+		if (current.isEmpty())
+			return;
+		bool ours = !lut_filter_name.isEmpty() || current == managed ||
+			    (!old_preset_lut.isEmpty() && current == old_preset_lut) ||
+			    m_presetsModel.find("lut_path", current) >= 0;
+		if (!ours)
+			return;
+		clear_lut_filter(filter);
+		return;
+	}
+
+	QFileInfo fi(path);
+	long long mtime = fi.exists() ? (long long)fi.lastModified().toMSecsSinceEpoch() : 0;
+	long long size = fi.exists() ? (long long)fi.size() : 0;
+	/* Skip only when the same, unchanged file is already loaded. The clut
+	 * filter reloads its file on every update, so updating with the same
+	 * path is enough to pick up a rewritten LUT */
+	if (current == path && managed == path && obs_data_get_int(fs, lut_key_mtime) == mtime &&
+	    obs_data_get_int(fs, lut_key_size) == size)
 		return;
 	OBSDataAutoRelease change = obs_data_create();
 	obs_data_set_string(change, "image_path", QT_TO_UTF8(path));
+	obs_data_set_string(change, lut_key_managed_path, QT_TO_UTF8(path));
+	obs_data_set_int(change, lut_key_mtime, mtime);
+	obs_data_set_int(change, lut_key_size, size);
 	obs_source_update(filter, change);
 	ptz_info("LUT set to %s", QT_TO_UTF8(path));
 }
@@ -251,7 +348,8 @@ void PTZDevice::doPresetRecall(int preset_id)
 	last_recalled_preset = preset_id;
 
 	if (presetRemembersPicture(preset_id)) {
-		applyPicture(ptz_picture_from_json(m_presetsModel.presetProperty(preset_id, "picture_json").toString()));
+		applyPicture(
+			ptz_picture_from_json(m_presetsModel.presetProperty(preset_id, "picture_json").toString()));
 	} else if (had_own_picture && !hall_profile.isEmpty()) {
 		/* Leaving a shot with its own settings: back to the hall profile */
 		applyPicture(hall_profile);

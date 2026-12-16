@@ -313,8 +313,8 @@ void PTZDevice::update(OBSData config)
 	 * so only replace the profile when the config actually carries one */
 	if (obs_data_has_user_value(config, "hall_profile_json"))
 		hall_profile = ptz_picture_from_json(obs_data_get_string(config, "hall_profile_json"));
-	lut_filter_name = QString(obs_data_get_string(config, "lut_filter_name")).trimmed();
-	lut_default_path = obs_data_get_string(config, "lut_default_path");
+	updateLutConfig(QString(obs_data_get_string(config, "lut_filter_name")).trimmed(),
+			obs_data_get_string(config, "lut_default_path"));
 	calibrate_url = QString(obs_data_get_string(config, "calibrate_url")).trimmed();
 	autosave_enabled = obs_data_get_bool(config, "autosave_enabled");
 	autosave_delay_ms = (int)std::clamp<long long>(obs_data_get_int(config, "autosave_delay_s"), 1, 60) * 1000;

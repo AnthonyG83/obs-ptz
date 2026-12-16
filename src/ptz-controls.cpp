@@ -18,6 +18,9 @@
 #include <QDockWidget>
 #include <QStylePainter>
 #include <QDesktopServices>
+#include <QDir>
+#include <QDirIterator>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QLabel>
@@ -51,7 +54,7 @@ void ptz_load_controls(void)
 	obs_frontend_push_ui_translation(obs_module_get_string);
 	auto *ctrls = new PTZControls(main_window);
 
-	if (!obs_frontend_add_dock_by_id("ptz-dock", obs_module_text("PTZ.Dock.Name"), ctrls))
+	if (!obs_frontend_add_dock_by_id("ptz-hall-dock", obs_module_text("PTZ.Dock.Name"), ctrls))
 		blog(LOG_ERROR, "failed to add PTZ controls dock");
 
 	obs_frontend_pop_ui_translation();
@@ -638,8 +641,68 @@ void PTZControls::SaveConfig()
 	bfree(file);
 }
 
+/* Module config folder (plugin_config/<module>) without a trailing separator */
+static QString moduleConfigDir()
+{
+	char *path = obs_module_config_path("");
+	if (!path)
+		return QString();
+	QString dir = QDir::cleanPath(QDir::fromNativeSeparators(QString::fromUtf8(path)));
+	bfree(path);
+	return dir;
+}
+
+/* Sibling folder of the module config folder, e.g. plugin_config/obs-ptz */
+static QString siblingConfigDir(const QString &configDir, const char *name)
+{
+	if (configDir.isEmpty())
+		return QString();
+	return QDir::cleanPath(QFileInfo(configDir).dir().filePath(QString::fromUtf8(name)));
+}
+
+/*
+ * The Hall Edition stores its configuration in plugin_config/obs-ptz-hall.
+ * On first run copy (never move) everything from the upstream obs-ptz config
+ * folder so existing cameras, presets and LUTs carry over. LUT paths stored in
+ * the config are left as they are: the upstream folder is never deleted, and
+ * keeping them unchanged keeps them matching the image_path saved in existing
+ * scene collections' LUT filters (applyPresetLut uses that match to decide
+ * whether the loaded LUT is ours to clear).
+ */
+static void migrateUpstreamConfig()
+{
+	const QString newDir = moduleConfigDir();
+	const QString oldDir = siblingConfigDir(newDir, "obs-ptz");
+	if (newDir.isEmpty() || oldDir.isEmpty() || oldDir == newDir)
+		return;
+	/* config.json.bak alone means an interrupted safe-save; LoadConfig
+	 * recovers from it, so it must not be overwritten by upstream's config */
+	if (QFileInfo::exists(newDir + "/config.json") || QFileInfo::exists(newDir + "/config.json.bak") ||
+	    !QFileInfo(oldDir).isDir())
+		return;
+
+	int copied = 0, failed = 0;
+	QDir src(oldDir);
+	QDirIterator it(oldDir, QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+	while (it.hasNext()) {
+		const QString from = it.next();
+		const QString to = newDir + "/" + src.relativeFilePath(from);
+		if (QFileInfo::exists(to))
+			continue;
+		QDir().mkpath(QFileInfo(to).absolutePath());
+		if (QFile::copy(from, to))
+			copied++;
+		else
+			failed++;
+	}
+	blog(LOG_INFO, "Migrated configuration from %s to %s (%d files copied, %d failed)", QT_TO_UTF8(oldDir),
+	     QT_TO_UTF8(newDir), copied, failed);
+}
+
 void PTZControls::LoadConfig()
 {
+	migrateUpstreamConfig();
+
 	char *file = obs_module_config_path("config.json");
 	OBSDataArray array;
 
@@ -648,9 +711,12 @@ void PTZControls::LoadConfig()
 
 	OBSDataAutoRelease loaddata = obs_data_create_from_json_file_safe(file, "bak");
 	if (!loaddata) {
-		/* Try loading from the old configuration path */
-		auto f = QString(file).replace("obs-ptz", "ptz-controls");
-		loaddata = obs_data_create_from_json_file_safe(QT_TO_UTF8(f), "bak");
+		/* Try loading from the old (pre obs-ptz) ptz-controls configuration path */
+		const QString legacy = siblingConfigDir(moduleConfigDir(), "ptz-controls");
+		if (!legacy.isEmpty()) {
+			const QString legacyFile = legacy + "/config.json";
+			loaddata = obs_data_create_from_json_file_safe(QT_TO_UTF8(legacyFile), "bak");
+		}
 	}
 	bfree(file);
 	if (!loaddata)
@@ -1129,9 +1195,10 @@ void PTZControls::on_presetListView_customContextMenuRequested(const QPoint &pos
 			if (ptz->canUndoAutosave(preset_id))
 				undoAction = presetContext.addAction(obs_module_text("PTZ.Preset.UndoAutosave"));
 			QString lut = ptz->presetLut(preset_id);
-			lutAction = presetContext.addAction(
-				lut.isEmpty() ? QString(obs_module_text("PTZ.Preset.SetLut"))
-					      : QString(obs_module_text("PTZ.Preset.ChangeLut")).arg(QFileInfo(lut).fileName()));
+			lutAction = presetContext.addAction(lut.isEmpty()
+								    ? QString(obs_module_text("PTZ.Preset.SetLut"))
+								    : QString(obs_module_text("PTZ.Preset.ChangeLut"))
+									      .arg(QFileInfo(lut).fileName()));
 			if (!lut.isEmpty())
 				lutClearAction = presetContext.addAction(obs_module_text("PTZ.Preset.ClearLut"));
 			if (!ptz->calibrateUrl().isEmpty())
@@ -1207,7 +1274,8 @@ void PTZControls::on_cameraList_customContextMenuRequested(const QPoint &pos)
 	connect(operatorAction, &QAction::toggled, this, &PTZControls::setOperatorMode);
 
 	PTZDevice *ptz = ptzDeviceList.getDevice(index);
-	QAction *pictureMenuAction = nullptr, *restoreAction = nullptr, *checkAction = nullptr, *calibrateAction = nullptr;
+	QAction *pictureMenuAction = nullptr, *restoreAction = nullptr, *checkAction = nullptr,
+		*calibrateAction = nullptr;
 	if (ptz) {
 		context.addSeparator();
 		pictureMenuAction = context.addAction(obs_module_text("PTZ.Picture.Button.Tooltip"));

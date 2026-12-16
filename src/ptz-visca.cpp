@@ -519,6 +519,10 @@ PTZVisca::PTZVisca(OBSData config) : PTZDevice(config)
 		active_cmd[i] = std::nullopt;
 	connect(&timeout_timer, &QTimer::timeout, this, &PTZVisca::timeout);
 	connect(&update_timer, &QTimer::timeout, this, &PTZVisca::update_timer_callback);
+	/* A picture refresh gives up on missing replies after 1.5 s */
+	pic_refresh_timer.setSingleShot(true);
+	pic_refresh_timer.setInterval(1500);
+	connect(&pic_refresh_timer, &QTimer::timeout, this, &PTZVisca::picRefreshDone);
 }
 
 void PTZVisca::scan_commands()
@@ -752,22 +756,36 @@ void PTZVisca::receive(const QByteArray &msg)
 			for (auto item = obs_data_first(rslt_props); item; obs_data_item_next(&item))
 				stale_settings -= obs_data_item_get_name(item);
 
+			/* Picture values just read are confirmed. Done before
+			 * settingsChanged so listeners see the pending state
+			 * that goes with the new values */
+			picRepliesReceived(rslt_props);
 			/* Data has been updated */
 			obs_data_set_obj(rslt_props, "statistics", statistics);
 			emit settingsChanged(rslt_props);
 			obs_data_release(rslt_props);
+		} else if (active_cmd[slot]->cmd.size() > 1 && active_cmd[slot]->cmd[1] == 0x01) {
+			/* A command finished; a picture setting is now confirmed */
+			picCommandCompleted(active_cmd[slot]->cmd);
 		}
 
 		active_cmd[slot] = std::nullopt;
 		break;
 	case VISCA_RESPONSE_ERROR: {
-		timeout_timer.stop();
 		/* Remember which command failed so a picture setting can try
-		 * its alternative opcode */
+		 * its alternative opcode. An error on a socket belongs to the
+		 * command running there, not to the one waiting in slot 0 */
 		QByteArray failed;
-		if (slot != 0 && active_cmd[slot].has_value())
+		int error = msg.size() > 2 ? (unsigned char)msg[2] : 0;
+		if (slot != 0 && active_cmd[slot].has_value()) {
 			failed = active_cmd[slot]->cmd;
-		else if (active_cmd[0].has_value())
+			ptz_debug("rx error: %s", msg.toHex(':').data());
+			active_cmd[slot] = std::nullopt;
+			picCommandFailed(failed, error);
+			break;
+		}
+		timeout_timer.stop();
+		if (active_cmd[0].has_value())
 			failed = active_cmd[0]->cmd;
 		/* This command failed, don't generate it again */
 		if (active_cmd[0].has_value()) {
@@ -778,7 +796,7 @@ void PTZVisca::receive(const QByteArray &msg)
 		active_cmd[0] = std::nullopt;
 		active_cmd[slot] = std::nullopt;
 		if (!failed.isEmpty())
-			picCommandFailed(failed);
+			picCommandFailed(failed, error);
 		break;
 	}
 	default:

@@ -64,11 +64,24 @@ protected:
 	QMap<QString, int> pic_set_alt;
 	QMap<QString, int> pic_inq_alt;
 	QMap<QString, int> pic_last_value;
+	QMap<QString, int> pic_set_strikes;
+	/* When each pending picture value was sent (ms since the epoch) */
+	QMap<QString, qint64> pic_pending_since;
 	QSet<QString> pic_unreadable;
 	QSet<QString> pic_unsupported;
-	void picSend(const QString &key, int value);
-	void picInquire(const QString &key);
-	void picCommandFailed(const QByteArray &cmd);
+	/* Built once per camera, so one camera's quirks don't leak into another */
+	mutable QList<PTZPictureControl> pic_controls;
+	/* Inquiries of the running picture refresh still waiting for a reply */
+	QSet<QString> pic_refresh_waiting;
+	QTimer pic_refresh_timer;
+	bool picSend(const QString &key, int value);
+	bool picInquire(const QString &key);
+	void picConfirm(const QString &key, int value);
+	void picRefreshAnswered(const QString &key);
+	void picRefreshDone();
+	void picRepliesReceived(obs_data_t *replies);
+	void picCommandCompleted(const QByteArray &cmd);
+	void picCommandFailed(const QByteArray &cmd, int error);
 
 protected slots:
 	void receive(const QByteArray &msg);

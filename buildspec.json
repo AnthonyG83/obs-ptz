@@ -51,11 +51,11 @@
     },
     "platformConfig": {
         "macos": {
-            "bundleId": "ca.secretlab.obs-ptz"
+            "bundleId": "ca.secretlab.obs-ptz-hall"
         }
     },
-    "name": "obs-ptz",
-    "displayName": "PTZ Camera Control for OBS",
+    "name": "obs-ptz-hall",
+    "displayName": "PTZ Controls – Hall Edition",
     "version": "0.19.2",
     "author": "Grant Likely",
     "website": "https://obsproject.com/forum/resources/ptz-controls.1284",

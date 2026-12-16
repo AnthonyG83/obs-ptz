@@ -3,6 +3,12 @@
 [![Push](https://github.com/glikely/obs-ptz/actions/workflows/push.yaml/badge.svg)](https://github.com/glikely/obs-ptz/actions/workflows/push.yaml)
 [![Crowdin](https://badges.crowdin.net/obs-ptz/localized.svg)](https://crowdin.com/project/obs-ptz)
 
+> **PTZ Controls – Hall Edition.** This fork builds as the `obs-ptz-hall`
+> module and stores its settings in `plugin_config/obs-ptz-hall` (settings,
+> presets and LUTs from an existing `plugin_config/obs-ptz` folder are copied
+> on first run). It replaces upstream PTZ Controls and cannot be installed
+> alongside it.
+
 This is a plugin for controlling PTZ Cameras from OBS studio.
 
 This plugin adds a new control dock window that can be used to control pan,

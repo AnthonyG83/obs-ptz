@@ -1,36 +1,89 @@
+﻿; Inno Setup script for PTZ Controls - Hall Edition.
+; CMake turns this template into build_x64/installer-Windows.iss (see
+; CMakeLists.txt) and .github/scripts/Package-Windows.ps1 compiles it with
+; ISCC. This file is UTF-8 with a BOM so the en dash in the name survives.
+
 #define MyAppName "@CMAKE_PROJECT_NAME@"
-#define MyAppFullName "PTZ Controls (for OBS Studio)"
+#define MyAppFullName "PTZ Controls – Hall Edition"
 #define MyAppVersion "@PLUGIN_VERSION@"
 #define MyAppPublisher "@PLUGIN_AUTHOR@"
 #define MyAppURL "https://obsproject.com/forum/resources/ptz-controls.1284/"
 
+; Upstream PTZ Controls. The Hall Edition keeps the same OBS source/filter IDs,
+; so the two cannot be loaded by OBS at the same time.
+#define UpstreamName "obs-ptz"
+#define UpstreamAppId "{91164700-22BC-4204-9F2D-AA8D6986A602}"
+
+#if MyAppName == UpstreamName
+  #error The module must be named obs-ptz-hall (buildspec.json "name"); installing as obs-ptz would remove itself.
+#endif
+
 [Setup]
 ; NOTE: The value of AppId uniquely identifies this application.
 ; Do not use the same AppId value in installers for other applications.
-; (To generate a new GUID, click Tools | Generate GUID inside the IDE.)
-AppId={{91164700-22BC-4204-9F2D-AA8D6986A602}
+; This is deliberately different from upstream PTZ Controls ({#UpstreamAppId}).
+AppId={{D67F5E69-DF92-49D4-BD24-18991E2960E2}
 AppName={#MyAppFullName}
 AppVersion={#MyAppVersion}
+AppVerName={#MyAppFullName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}
+UninstallDisplayName={#MyAppFullName}
+; OBS only looks for plugins in this exact folder, so do not let the user change it.
 DefaultDirName={commonappdata}\obs-studio\plugins\{#MyAppName}
-DefaultGroupName={#MyAppFullName}
+DisableDirPage=yes
+UsePreviousAppDir=no
+DisableProgramGroupPage=yes
+PrivilegesRequired=admin
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 OutputBaseFilename={#MyAppName}-{#MyAppVersion}-Windows-Installer
 Compression=lzma
 SolidCompression=yes
 DirExistsWarning=no
+WizardStyle=modern
+; Show the welcome page so users see the "close OBS Studio" note.
+DisableWelcomePage=no
+#ifdef SIGN_INSTALLER
+; Package-Windows.ps1 passes /DSIGN_INSTALLER and /Shallsign=... when a
+; Windows code signing certificate is available in CI.
+SignTool=hallsign
+SignedUninstaller=yes
+#endif
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Messages]
+WelcomeLabel2=This will add [name] to OBS Studio on this computer.%n%nPlease close OBS Studio before you continue.
+FinishedLabelNoIcons=[name] is ready. Open OBS Studio to start using it.
+ConfirmUninstall=Remove %1 from OBS Studio? Your cameras and presets will be kept.
+
+[InstallDelete]
+; Clear out files from an older Hall Edition so nothing stale is left behind.
+; User settings live in %APPDATA%\obs-studio\plugin_config and are not touched.
+Type: filesandordirs; Name: "{app}\bin"
+Type: filesandordirs; Name: "{app}\data"
 
 [Files]
 Source: "..\release\Package\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\LICENSE"; Flags: dontcopy
 ; NOTE: Don't use "Flags: ignoreversion" on any shared system files
 
+[Run]
+; TODO(Phase 4): allow the phone page through Windows Firewall, e.g.
+; Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""{#MyAppFullName} phone page"" dir=in action=allow protocol=TCP localport=8088 profile=private program=""{code:GetObsExe}"""; Flags: runhidden
+; and remove the rule again in [UninstallRun].
+
 [Code]
+const
+  UpstreamUninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#UpstreamAppId}_is1';
+
+var
+  UpstreamUninstaller: String;
+
 procedure InitializeWizard();
 var
   GPLText: AnsiString;
@@ -43,4 +96,237 @@ begin
     'Press Page Down to see the rest of the agreement. Once you are aware of your rights, click Next to continue.',
     String(GPLText)
   );
+end;
+
+{ ---- Is OBS running? ---- }
+
+function ProcessQueryHasResults(const Where: String): Boolean;
+var
+  Locator, Service, Procs: Variant;
+begin
+  Result := False;
+  try
+    Locator := CreateOleObject('WbemScripting.SWbemLocator');
+    Service := Locator.ConnectServer('.', 'root\CIMV2');
+    Procs := Service.ExecQuery('SELECT ProcessId FROM Win32_Process WHERE ' + Where);
+    Result := Procs.Count > 0;
+  except
+    Result := False;
+  end;
+end;
+
+function IsProcessRunning(const ExeName: String): Boolean;
+begin
+  Result := ProcessQueryHasResults('Name = ''' + ExeName + '''');
+end;
+
+{ Pattern uses WQL LIKE wildcards (% and _). }
+function IsProcessRunningLike(const Pattern: String): Boolean;
+begin
+  Result := ProcessQueryHasResults('Name LIKE ''' + Pattern + '''');
+end;
+
+function IsObsRunning(): Boolean;
+begin
+  { OBS Studio holds the "OBSStudioCore" mutex while it runs. }
+  Result := CheckForMutexes('OBSStudioCore') or IsProcessRunning('obs64.exe');
+end;
+
+{ Ask the user to close OBS. Returns False if they gave up. }
+function WaitForObsClosed(): Boolean;
+begin
+  Result := True;
+  while IsObsRunning() do
+  begin
+    if SuppressibleMsgBox('OBS Studio is open.' + #13#10 + #13#10 +
+        'Please close OBS Studio, then click Retry.',
+        mbError, MB_RETRYCANCEL, IDCANCEL) <> IDRETRY then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  Result := WaitForObsClosed();
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  Result := WaitForObsClosed();
+end;
+
+{ ---- Upstream PTZ Controls ---- }
+
+function ObsInstallDir(): String;
+begin
+  { The OBS Studio installer records its folder here; fall back to the default. }
+  if not RegQueryStringValue(HKLM64, 'Software\OBS Studio', '', Result) or (Result = '') then
+    if not RegQueryStringValue(HKLM32, 'Software\OBS Studio', '', Result) or (Result = '') then
+      Result := ExpandConstant('{commonpf64}\obs-studio');
+  Result := RemoveBackslashUnlessRoot(Result);
+end;
+
+function DefaultObsInstallDir(): String;
+begin
+  Result := ExpandConstant('{commonpf64}\obs-studio');
+end;
+
+function UpstreamPluginDir(): String;
+begin
+  Result := ExpandConstant('{commonappdata}\obs-studio\plugins\{#UpstreamName}');
+end;
+
+{ Very old upstream versions installed straight into the OBS program folder. }
+function UpstreamLegacyDll(const ObsDir: String): String;
+begin
+  Result := ObsDir + '\obs-plugins\64bit\{#UpstreamName}.dll';
+end;
+
+function UpstreamLegacyPdb(const ObsDir: String): String;
+begin
+  Result := ObsDir + '\obs-plugins\64bit\{#UpstreamName}.pdb';
+end;
+
+function UpstreamLegacyDataDir(const ObsDir: String): String;
+begin
+  Result := ObsDir + '\data\obs-plugins\{#UpstreamName}';
+end;
+
+function UpstreamLegacyPresentIn(const ObsDir: String): Boolean;
+begin
+  Result := FileExists(UpstreamLegacyDll(ObsDir)) or DirExists(UpstreamLegacyDataDir(ObsDir));
+end;
+
+{ Check both the registered OBS folder and the default one, in case OBS now
+  lives elsewhere and an old copy was left behind in the default folder. }
+function UpstreamLegacyPresent(): Boolean;
+begin
+  Result := UpstreamLegacyPresentIn(ObsInstallDir());
+  if CompareText(ObsInstallDir(), DefaultObsInstallDir()) <> 0 then
+    Result := Result or UpstreamLegacyPresentIn(DefaultObsInstallDir());
+end;
+
+procedure RemoveUpstreamLegacyIn(const ObsDir: String);
+begin
+  if FileExists(UpstreamLegacyDll(ObsDir)) then
+    DeleteFile(UpstreamLegacyDll(ObsDir));
+  if FileExists(UpstreamLegacyPdb(ObsDir)) then
+    DeleteFile(UpstreamLegacyPdb(ObsDir));
+  if DirExists(UpstreamLegacyDataDir(ObsDir)) then
+    DelTree(UpstreamLegacyDataDir(ObsDir), True, True, True);
+end;
+
+function UpstreamUninstallKeyExists(): Boolean;
+begin
+  Result := RegKeyExists(HKLM32, UpstreamUninstallKey) or RegKeyExists(HKLM64, UpstreamUninstallKey) or
+    RegKeyExists(HKCU, UpstreamUninstallKey);
+end;
+
+{ Only used once the old files are gone, so Windows Settings > Apps does not
+  keep listing PTZ Controls with an uninstaller that no longer works. }
+procedure DeleteUpstreamUninstallKey();
+begin
+  RegDeleteKeyIncludingSubkeys(HKLM32, UpstreamUninstallKey);
+  RegDeleteKeyIncludingSubkeys(HKLM64, UpstreamUninstallKey);
+  RegDeleteKeyIncludingSubkeys(HKCU, UpstreamUninstallKey);
+end;
+
+function FindUpstreamUninstaller(): String;
+begin
+  { Upstream's installer ran in 32-bit mode, so look in both registry views. }
+  if not RegQueryStringValue(HKLM32, UpstreamUninstallKey, 'UninstallString', Result) then
+    if not RegQueryStringValue(HKLM64, UpstreamUninstallKey, 'UninstallString', Result) then
+      if not RegQueryStringValue(HKCU, UpstreamUninstallKey, 'UninstallString', Result) then
+        Result := '';
+  Result := RemoveQuotes(Result);
+  if (Result <> '') and not FileExists(Result) then
+    Result := '';
+end;
+
+function UpstreamInstalled(): Boolean;
+begin
+  UpstreamUninstaller := FindUpstreamUninstaller();
+  Result := (UpstreamUninstaller <> '') or UpstreamUninstallKeyExists() or DirExists(UpstreamPluginDir()) or
+    UpstreamLegacyPresent();
+end;
+
+{ Inno uninstallers relaunch themselves from a temporary _iu*.tmp copy. }
+function InnoUninstallerRunning(): Boolean;
+begin
+  Result := IsProcessRunningLike('_iu%.tmp');
+end;
+
+{ Remove only the old plugin's program files. Never touch
+  %APPDATA%\obs-studio\plugin_config, which holds the user's cameras and presets. }
+function RemoveUpstream(): Boolean;
+var
+  ResultCode, I: Integer;
+begin
+  if UpstreamUninstaller <> '' then
+  begin
+    Log('Running upstream uninstaller: ' + UpstreamUninstaller);
+    if Exec(UpstreamUninstaller, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '',
+        SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    begin
+      { The first process exits straight after relaunching from a temp copy,
+        so wait (up to 2 minutes) for the real work to finish: the uninstaller
+        deletes itself last and then its temp process exits. }
+      I := 0;
+      while (FileExists(UpstreamUninstaller) or InnoUninstallerRunning()) and (I < 480) do
+      begin
+        Sleep(250);
+        I := I + 1;
+      end;
+      if I >= 480 then
+        Log('Timed out waiting for the upstream uninstaller.');
+    end else
+      Log('Upstream uninstaller could not be started: ' + SysErrorMessage(ResultCode));
+  end;
+
+  { Clean up whatever is left (or a manual/zip install). }
+  if DirExists(UpstreamPluginDir()) then
+    DelTree(UpstreamPluginDir(), True, True, True);
+  RemoveUpstreamLegacyIn(ObsInstallDir());
+  if CompareText(ObsInstallDir(), DefaultObsInstallDir()) <> 0 then
+    RemoveUpstreamLegacyIn(DefaultObsInstallDir());
+
+  Result := not DirExists(UpstreamPluginDir()) and not UpstreamLegacyPresent();
+
+  { If the files are gone but the uninstaller did not finish (or was missing),
+    remove its stale entry from Windows Settings > Apps as well. }
+  if Result and UpstreamUninstallKeyExists() then
+  begin
+    Log('Removing stale upstream uninstall entry.');
+    DeleteUpstreamUninstallKey();
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+
+  if not WaitForObsClosed() then
+  begin
+    Result := 'OBS Studio is still open. Please close it and run this installer again.';
+    Exit;
+  end;
+
+  if UpstreamInstalled() then
+  begin
+    if SuppressibleMsgBox('PTZ Controls is already installed. The Hall Edition replaces it.' + #13#10 + #13#10 +
+        'Remove the old version now? (Your cameras and presets will be kept.)',
+        mbConfirmation, MB_YESNO, IDYES) <> IDYES then
+    begin
+      Result := 'The Hall Edition cannot run alongside the old PTZ Controls, so nothing was installed.' + #13#10 +
+        'Run this installer again when you are ready to replace the old version.';
+      Exit;
+    end;
+
+    if not RemoveUpstream() then
+      Result := 'The old PTZ Controls could not be removed completely.' + #13#10 +
+        'Please uninstall it from Windows Settings > Apps, then run this installer again.';
+  end;
 end;

@@ -142,8 +142,9 @@ PTZPictureDialog::PTZPictureDialog(PTZDevice *ptz_, QWidget *parent) : QDialog(p
 					combo->addItem(o.second, o.first);
 				combo->setCurrentIndex(-1);
 				QString key = c.key;
-				connect(combo, &QComboBox::activated, this,
-					[this, combo, key](int) { onEditorChanged(key, combo->currentData().toInt()); });
+				connect(combo, &QComboBox::activated, this, [this, combo, key](int) {
+					onEditorChanged(key, combo->currentData().toInt());
+				});
 				editors[c.key] = combo;
 				form->addRow(label, combo);
 			} else {
@@ -160,7 +161,8 @@ PTZPictureDialog::PTZPictureDialog(PTZDevice *ptz_, QWidget *parent) : QDialog(p
 				h->addWidget(value);
 				QString key = c.key;
 				PTZPictureControl ctl = c;
-				connect(slider, &QSlider::valueChanged, this, [value, ctl](int v) { value->setText(ctl.valueText(v)); });
+				connect(slider, &QSlider::valueChanged, this,
+					[value, ctl](int v) { value->setText(ctl.valueText(v)); });
 				/* Send once the slider is let go, or on each key step, so
 				 * dragging doesn't flood the camera with commands */
 				connect(slider, &QSlider::sliderReleased, this,
@@ -228,7 +230,12 @@ void PTZPictureDialog::refreshEditors()
 		return;
 	updating = true;
 	for (const auto &c : ptz->pictureControls()) {
-		auto v = ptz->pictureValue(c.key);
+		/* A value the user picked and the camera has not confirmed
+		 * yet stays shown, so the editor doesn't jump back to an older
+		 * value while a newer one is on its way */
+		auto v = ptz->pendingPictureValue(c.key);
+		if (!v)
+			v = ptz->pictureValue(c.key);
 		QWidget *w = editors.value(c.key);
 		if (!w || !v)
 			continue;
