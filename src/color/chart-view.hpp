@@ -55,9 +55,16 @@ public:
 		      const std::map<std::string, double> &de_after = {});
 	void clearSpots();
 
-	/* Read-only shows the frame and grid without handles (result pages) */
+	/* Read-only shows the frame and grid without handles (result pages,
+	 * the live preview while the chart is being looked for). A read-only
+	 * view takes no keyboard focus */
 	void setEditable(bool editable);
 	bool isEditable() const { return m_editable; }
+
+	/* Hides the outline, grid and handles, leaving just the picture (the
+	 * live preview before the chart is found). Default shown */
+	void setQuadVisible(bool visible);
+	bool isQuadVisible() const { return m_quadVisible; }
 
 	QSize sizeHint() const override;
 	QSize minimumSizeHint() const override;
@@ -94,6 +101,7 @@ private:
 	int m_rows = 6;
 	bool m_gridVisible = true;
 	bool m_editable = true;
+	bool m_quadVisible = true;
 	int m_dragHandle = -1;
 	int m_focusHandle = 0;
 	QPointF m_dragPos;

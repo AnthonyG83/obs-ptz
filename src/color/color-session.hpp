@@ -5,12 +5,17 @@
  * A UI-thread state machine. The dock (and, in Phase 4, the phone page) are
  * views of it: they call the methods below and redraw on the signals.
  *
- *   Idle --start()--> Idle(target set) --capture()--> Capturing
+ *   Idle --start()--> Idle(target set) --startDetecting()--> Detecting
+ *   Detecting --chart held steady--> Reading (read() with the found corners)
+ *   Detecting --placeCornersManually()--> PlaceCorners (last found corners, or capture())
+ *   Idle --capture()--> Capturing
  *   Capturing --frame--> PlaceCorners            (nullptr frame -> error, back to Idle/previous)
  *   PlaceCorners --setQuad()...read()--> Reading --done--> ShowResult
  *   ShowResult --saveForShot()/saveAsDefault()--> Saving --done--> ShowResult (isSaved() true)
  *   ShowResult --verify()--> Verifying --done--> ShowResult (verification() set)
- *   PlaceCorners/ShowResult --capture()--> Capturing  (retake)
+ *   PlaceCorners/ShowResult --capture()--> Capturing  (retake, manual)
+ *   PlaceCorners/ShowResult --startDetecting()--> Detecting  (retake, automatic)
+ *   ShowResult --adjustCorners()--> PlaceCorners (the corners that were read)
  *   any --cancel()--> Idle
  *
  * Methods called in a state where they make no sense are ignored (return
@@ -22,6 +27,27 @@
  * a generation counter drops results that arrive after cancel()/restart.
  * Workers copy what they need (frame shared_ptr, quad, chart id) and never
  * touch PTZDevice or OBS objects.
+ *
+ * Automatic chart finding (Phase 2, chart-detect.hpp): in Detecting a timer
+ * asks the filter for a frame about every 1.2 s; each frame is searched
+ * with ptzcolor::detectChart() on workerPool(), hinted with the last found
+ * corners (or the shot's saved chart_quad_json). At most one capture or
+ * search is in flight at a time; a result is dropped when the generation
+ * changed (cancel, start, another step) or the state left Detecting. The
+ * results feed a ptzcolor::QuadTracker on the UI thread; when it reports
+ * the chart steady the session reads that frame straight away, with the
+ * patches and orientation the detector found (DetectResult::measured;
+ * readRegion() is only used for corners placed by hand). After about
+ * 12 s without a steady chart detectSlow() turns true (the dock then offers
+ * manual corners) while searching goes on. setDetectPaused() stops the
+ * timer while nobody can see the dock. startDetecting(settle_ms) after a
+ * preset recall: frames asked for in the first settle_ms are shown but
+ * never count towards "steady", so a camera still moving or still
+ * adjusting its exposure and white balance is not read.
+ * Which charts are tried: only chartId() after setChart(); every chart
+ * after setChartAutomatic() (then chartId() becomes the chart found; for
+ * corners placed by hand read() tries every chart and keeps the one that
+ * reads best).
  *
  * Persistence (PTZDevice's config.json, free-form keys, no schema change):
  *  preset  "color_model_json"  ptzcolor::Model::toJson() for that shot
@@ -55,6 +81,7 @@
  */
 #pragma once
 
+#include <QElapsedTimer>
 #include <QObject>
 #include <QImage>
 #include <QPointer>
@@ -62,18 +89,33 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include "chart-detect.hpp"
 #include "color-math.hpp"
 
 class PTZDevice;
 class QThreadPool;
+class QTimer;
 struct CapturedFrame;
 
 class ColorSession : public QObject {
 	Q_OBJECT
 
 public:
-	enum class State { Idle, Capturing, PlaceCorners, Reading, ShowResult, Saving, Verifying };
+	enum class State { Idle, Detecting, Capturing, PlaceCorners, Reading, ShowResult, Saving, Verifying };
 	Q_ENUM(State)
+
+	/* What the live search would like the operator to change (Detecting) */
+	enum class DetectHint {
+		None,
+		NotFound,      /* no card seen: whole card in view, well lit */
+		PartlyOutside, /* part of the card is outside the picture */
+		TooSmall,      /* card too far away / too small */
+		Colours,       /* a grid was seen but its colours don't match: glare or uneven light */
+		WrongSide,     /* colours don't match the card picked on the first page */
+		HoldStill,     /* found, but it keeps moving */
+		NoPicture      /* the frames are unusable */
+	};
+	Q_ENUM(DetectHint)
 
 	/* preset_id meaning "the camera's default, used by every shot without
 	 * its own correction" */
@@ -84,7 +126,7 @@ public:
 
 	/* ------------------------------------------------ state and target */
 	State state() const { return m_state; }
-	bool isBusy() const;       /* Capturing, Reading, Saving or Verifying */
+	bool isBusy() const;       /* Capturing, Reading, Saving or Verifying (not Detecting) */
 	PTZDevice *device() const; /* defined out of line: PTZDevice is incomplete here */
 	int presetId() const { return m_presetId; }
 	QString cameraName() const;
@@ -107,8 +149,14 @@ public:
 	 * finds the real orientation). Allowed in PlaceCorners and ShowResult
 	 * (going back to PlaceCorners) */
 	void setQuad(const ptzcolor::Quad &quad);
-	/* Chart page id (ptzcolor::charts()); default "spyder24" */
+	/* Chart page id (ptzcolor::charts()); default "spyder24". The live
+	 * search then only looks for this chart */
 	void setChart(const std::string &chart_id);
+	/* The live search tries every chart; chartId() becomes the one found.
+	 * Takes effect at start() (which picks the shot's last chart for manual
+	 * corners) */
+	void setChartAutomatic();
+	bool chartKnown() const { return m_chartKnown; }
 	/* Default ptzcolor::FitMode::Full */
 	void setMode(ptzcolor::FitMode mode);
 	/* Optional: the camera's white balance in Kelvin, for advice wording
@@ -127,6 +175,32 @@ public:
 	bool verify();
 	/* Drops any work in flight and goes back to Idle (target kept) */
 	void cancel();
+
+	/* ------------------------------------------------ automatic chart finding */
+	/* Starts looking for the chart in live frames. Allowed in Idle,
+	 * PlaceCorners and ShowResult (a retake). -> Detecting. Errors (no
+	 * source, filter off, no picture) end it like capture() does.
+	 * settle_ms: frames asked for before then never make the card
+	 * "steady" (the camera was just sent to the shot) */
+	bool startDetecting(int settle_ms = 0);
+	/* Stops/restarts the frame timer without leaving Detecting (the dock
+	 * is hidden). Resuming restarts the "slow" clock */
+	void setDetectPaused(bool paused);
+	/* Detecting/Idle -> PlaceCorners on the newest frame with the last
+	 * found corners (else the saved/centred ones); captures a frame first
+	 * when there is none yet */
+	bool placeCornersManually();
+	/* ShowResult -> PlaceCorners with the corners that produced the result */
+	bool adjustCorners();
+
+	/* Live search state for the views (valid in Detecting) */
+	QImage detectImage() const { return m_detectImage; }       /* newest searched frame */
+	bool detectFound() const { return m_detectFound; }         /* the newest frame had the chart */
+	ptzcolor::Quad detectQuad() const { return m_detectQuad; } /* its corners (image px) */
+	std::string detectChartId() const { return m_detectChartId; }
+	bool detectSlow() const { return m_detectSlow; } /* ~12 s without a steady chart */
+	DetectHint detectHint() const { return m_detectHint; }
+	bool detectEverFound() const { return m_lastGoodFraction.has_value(); }
 
 	/* ------------------------------------------------ results */
 	std::shared_ptr<CapturedFrame> frame() const { return m_frame; }
@@ -193,6 +267,8 @@ signals:
 	void resultReady();
 	void saved(bool for_shot);
 	void verified();
+	/* The live search has a new frame and/or result (detect* accessors) */
+	void detectionUpdated();
 	/* Plain-language, already translated (obs_module_text "PTZ.Colour.Error.*").
 	 * After an error the state is the last stable one (Idle, PlaceCorners or
 	 * ShowResult) */
@@ -205,6 +281,16 @@ private:
 	void fail(const char *locale_key);
 	bool save(bool for_shot);
 	void finishSave(bool for_shot, bool file_ok, const QString &path);
+	void detectTick();
+	void onDetectFrame(std::shared_ptr<CapturedFrame> frame);
+	void onDetectResult(const ptzcolor::DetectResult &result, std::shared_ptr<CapturedFrame> frame,
+			    const QImage &image);
+	void resetDetect();
+	/* m_quad (and the result's corners) follow a frame of another size */
+	void rescaleQuads(int from_w, int from_h, int to_w, int to_h);
+	/* Fractions <-> pixels of a w x h frame */
+	static ptzcolor::Quad toFraction(const ptzcolor::Quad &q, int w, int h);
+	static ptzcolor::Quad fromFraction(const ptzcolor::Quad &q, int w, int h);
 
 	/* Lets worker threads post results back only while this object lives */
 	struct Life;
@@ -234,4 +320,35 @@ private:
 	bool m_saved = false;
 	QString m_lutPath;
 	std::optional<ptzcolor::Evaluation> m_verification;
+
+	/* Automatic chart finding */
+	bool m_chartKnown = true;
+	QTimer *m_detectTimer = nullptr;
+	bool m_detectPaused = false;
+	QElapsedTimer m_detectClock;
+	bool m_detectCaptureBusy = false; /* a capture request is out (any generation) */
+	int m_detectJobs = 0;             /* searches running (any generation) */
+	int m_detectNoFrame = 0;          /* consecutive captures without a picture */
+	ptzcolor::QuadTracker m_tracker;
+	QImage m_detectImage;
+	bool m_detectFound = false;
+	ptzcolor::Quad m_detectQuad{};
+	std::string m_detectChartId;
+	bool m_detectSlow = false;
+	DetectHint m_detectHint = DetectHint::None;
+	/* The frame of the last found chart, and that chart's corners as
+	 * fractions (kept across retakes; the next search starts there) */
+	std::shared_ptr<CapturedFrame> m_foundFrame;
+	QImage m_foundImage;
+	std::optional<ptzcolor::Quad> m_lastGoodFraction;
+	/* The newest searched frame, for manual corners (this search only) */
+	std::shared_ptr<CapturedFrame> m_liveFrame;
+	/* The steady detection m_frame and m_quad came from: read() uses its
+	 * patches while the corners are unchanged */
+	std::optional<ptzcolor::DetectResult> m_detected;
+	/* Settling after a recall: frames asked for before m_detectSettleMs on
+	 * m_detectSettleClock do not count towards "steady" */
+	QElapsedTimer m_detectSettleClock;
+	qint64 m_detectSettleMs = 0;
+	bool m_detectAskedSettled = true; /* the frame in flight was asked for after settling */
 };

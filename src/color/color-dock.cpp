@@ -13,12 +13,14 @@
 #include <QDockWidget>
 #include <QFormLayout>
 #include <QHBoxLayout>
+#include <QHideEvent>
 #include <QLabel>
 #include <QMessageBox>
 #include <QPainter>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QShowEvent>
 #include <QStackedWidget>
 #include <QTimer>
 #include <QToolButton>
@@ -32,6 +34,12 @@
 /* ------------------------------------------------------------------ helpers */
 
 namespace {
+
+/* After sending the camera to the shot: frames asked for within this many
+ * ms never make the card "held steady" (the move, then the shot's
+ * exposure and white balance settling). The first read then comes at
+ * least about 4 s after the recall */
+constexpr int kRecallSettleMs = 3000;
 
 QString tr_text(const char *key)
 {
@@ -219,6 +227,7 @@ ColorDock::ColorDock(QWidget *parent) : QFrame(parent)
 	connect(m_session, &ColorSession::saved, this, &ColorDock::onSaved);
 	connect(m_session, &ColorSession::verified, this, &ColorDock::onVerified);
 	connect(m_session, &ColorSession::error, this, &ColorDock::onError);
+	connect(m_session, &ColorSession::detectionUpdated, this, &ColorDock::onDetectionUpdated);
 	connect(m_chartView, &ChartView::quadChanged, this, [this](const ptzcolor::Quad &q) {
 		if (m_session->state() == ColorSession::State::PlaceCorners)
 			m_session->setQuad(q);
@@ -297,6 +306,8 @@ QWidget *ColorDock::buildPickPage()
 	m_cameraCombo = new QComboBox(page);
 	m_shotCombo = new QComboBox(page);
 	m_chartCombo = new QComboBox(page);
+	/* Empty data: look for any card (the default) */
+	m_chartCombo->addItem(tr_text("PTZ.Colour.Chart.Auto"), QString());
 	for (const auto &chart : ptzcolor::charts())
 		m_chartCombo->addItem(tr_text(QStringLiteral("PTZ.Colour.Chart.") + QString::fromStdString(chart.id)),
 				      QString::fromStdString(chart.id));
@@ -335,15 +346,36 @@ QWidget *ColorDock::buildHoldPage()
 	auto *text = wrap_label(page);
 	text->setText(tr_text("PTZ.Colour.Hold.Text"));
 	v->addWidget(text);
-	auto *capture = big_button("PTZ.Colour.Hold.Capture", true, page);
-	v->addWidget(capture);
+
+	/* Live picture, read-only; the outline appears when the card is found */
+	m_holdView = new ChartView(page);
+	m_holdView->setEditable(false);
+	m_holdView->setQuadVisible(false);
+	v->addWidget(m_holdView, 1);
+
+	m_holdStatus = wrap_label(page, 1.1, true);
+	v->addWidget(m_holdStatus);
+	m_holdHint = wrap_label(page);
+	m_holdHint->setStyleSheet("QLabel { background: rgba(242, 201, 76, 40); border-radius: 4px; padding: 6px; }");
+	m_holdHint->hide();
+	v->addWidget(m_holdHint);
+
+	m_holdRetry = big_button("PTZ.Colour.Hold.Retry", true, page);
+	m_holdRetry->hide();
+	v->addWidget(m_holdRetry);
+	m_holdManual = big_button("PTZ.Colour.Hold.Manual", false, page);
+	m_holdManual->hide();
+	v->addWidget(m_holdManual);
 	auto *back = big_button("PTZ.Colour.Back", false, page);
 	v->addWidget(back);
-	v->addStretch(1);
 
-	connect(capture, &QPushButton::clicked, this, [this]() {
+	connect(m_holdRetry, &QPushButton::clicked, this, [this]() {
 		clearError();
-		m_session->capture();
+		startDetecting();
+	});
+	connect(m_holdManual, &QPushButton::clicked, this, [this]() {
+		clearError();
+		m_session->placeCornersManually();
 	});
 	connect(back, &QPushButton::clicked, this, &ColorDock::backToPick);
 	return page;
@@ -454,6 +486,12 @@ QWidget *ColorDock::buildResultPage()
 	row->addWidget(over);
 	v->addLayout(row);
 
+	/* The card was found automatically; let the operator correct it */
+	m_adjustButton = new QPushButton(tr_text("PTZ.Colour.Result.Adjust"), page);
+	m_adjustButton->setFlat(true);
+	m_adjustButton->setCursor(Qt::PointingHandCursor);
+	v->addWidget(m_adjustButton, 0, Qt::AlignLeft);
+
 	/* Numbers only in here, collapsed by default */
 	m_detailsToggle = new QToolButton(page);
 	m_detailsToggle->setText(tr_text("PTZ.Colour.Result.Details"));
@@ -488,10 +526,17 @@ QWidget *ColorDock::buildResultPage()
 	connect(m_saveShotButton, &QPushButton::clicked, this, [this]() { saveClicked(true); });
 	connect(m_saveAllButton, &QPushButton::clicked, this, [this]() { saveClicked(false); });
 	connect(retake, &QPushButton::clicked, this, [this]() {
+		/* Find the card again in the live picture */
 		clearError();
-		m_session->capture();
+		m_fixShown = false;
+		startDetecting();
 	});
 	connect(over, &QPushButton::clicked, this, &ColorDock::backToPick);
+	connect(m_adjustButton, &QPushButton::clicked, this, [this]() {
+		clearError();
+		m_fixShown = false;
+		m_session->adjustCorners();
+	});
 	connect(m_detailsToggle, &QToolButton::toggled, this, [this](bool on) {
 		m_detailsToggle->setArrowType(on ? Qt::DownArrow : Qt::RightArrow);
 		m_details->setVisible(on);
@@ -749,6 +794,7 @@ void ColorDock::startClicked()
 
 	/* The camera has to be at the shot being calibrated. Moving a camera
 	 * that is on air is visible, so ask first */
+	bool recalled = false;
 	if (preset >= 0 && preset != ptz->lastRecalledPreset()) {
 		if (ptz->isLive()) {
 			QMessageBox box(this);
@@ -763,18 +809,23 @@ void ColorDock::startClicked()
 				return;
 		}
 		QMetaObject::invokeMethod(ptz, "presetRecallNow", Q_ARG(int, preset));
+		recalled = true;
 	}
 
 	m_fixShown = false;
-	m_session->setChart(m_chartCombo->currentData().toString().toStdString());
+	QString chart_choice = m_chartCombo->currentData().toString();
+	if (chart_choice.isEmpty())
+		m_session->setChartAutomatic();
+	else
+		m_session->setChart(chart_choice.toStdString());
 	m_session->setMode(m_colourOnly->isChecked() ? ptzcolor::FitMode::Colour : ptzcolor::FitMode::Full);
-	const ptzcolor::ChartDef *chart = ptzcolor::findChart(m_session->chartId());
-	if (chart)
-		m_chartView->setGrid(chart->columns(), chart->rows);
 	m_chartView->clearSpots();
 	m_chartView->setImage(QImage());
+	m_holdView->setImage(QImage());
+	m_holdView->setQuadVisible(false);
 	if (!m_session->start(ptz, preset))
-		return; /* error() already shown */
+		return;      /* error() already shown */
+	updateCornersGrid(); /* start() may pick the shot's last chart */
 	m_inWizard = true;
 	m_shotGoneShown = false;
 	for (const auto &c : m_sessionConnections)
@@ -790,6 +841,27 @@ void ColorDock::startClicked()
 	m_holdTitle->setText(wizardTitle());
 	showPage(PageHoldChart);
 	updateLiveBanner();
+	/* After a recall the camera moves, and may then restore the shot's
+	 * exposure and white balance: give it time before a card counts as
+	 * held steady */
+	startDetecting(recalled ? kRecallSettleMs : 0);
+	updateHoldPage();
+}
+
+void ColorDock::startDetecting(int settle_ms)
+{
+	if (!m_session->startDetecting(settle_ms))
+		return;
+	if (!isVisible())
+		m_session->setDetectPaused(true);
+}
+
+void ColorDock::updateCornersGrid()
+{
+	const ptzcolor::ChartDef *chart = ptzcolor::findChart(m_session->chartId());
+	if (!chart)
+		chart = &ptzcolor::defaultChart();
+	m_chartView->setGrid(chart->columns(), chart->rows);
 }
 
 void ColorDock::saveClicked(bool for_shot)
@@ -878,7 +950,13 @@ void ColorDock::showPageForState()
 	using State = ColorSession::State;
 	switch (m_session->state()) {
 	case State::Idle:
+		if (m_inWizard)
+			updateHoldPage();
 		showPage(m_inWizard ? PageHoldChart : PagePick);
+		break;
+	case State::Detecting:
+		updateHoldPage();
+		showPage(PageHoldChart);
 		break;
 	case State::Capturing:
 		m_workingLabel->setText(tr_text("PTZ.Colour.Working.Capturing"));
@@ -897,6 +975,7 @@ void ColorDock::showPageForState()
 		showPage(PageWorking);
 		break;
 	case State::PlaceCorners:
+		updateCornersGrid();
 		m_chartView->setEditable(true);
 		m_chartView->clearSpots();
 		showPage(PageCorners);
@@ -909,8 +988,81 @@ void ColorDock::showPageForState()
 
 void ColorDock::onFrameReady(const QImage &image)
 {
+	updateCornersGrid();
 	m_chartView->setImage(image);
 	m_chartView->setQuad(m_session->quad());
+}
+
+void ColorDock::onDetectionUpdated()
+{
+	if (m_session->state() == ColorSession::State::Detecting)
+		updateHoldPage();
+}
+
+void ColorDock::updateHoldPage()
+{
+	bool detecting = m_session->state() == ColorSession::State::Detecting;
+	bool found = detecting && m_session->detectFound();
+
+	m_holdView->setImage(m_session->detectImage());
+	if (found) {
+		const ptzcolor::ChartDef *chart = ptzcolor::findChart(m_session->detectChartId());
+		if (chart)
+			m_holdView->setGrid(chart->columns(), chart->rows);
+		m_holdView->setQuad(m_session->detectQuad());
+	}
+	m_holdView->setQuadVisible(found);
+
+	m_holdStatus->setVisible(detecting);
+	m_holdStatus->setText(tr_text(found ? "PTZ.Colour.Hold.Found" : "PTZ.Colour.Hold.Looking"));
+
+	/* Only after a while: most of the time the card is found quickly and
+	 * there is nothing to explain */
+	bool slow = detecting && m_session->detectSlow();
+	QString hint = slow ? detectHintText(m_session->detectHint()) : QString();
+	m_holdHint->setText(hint);
+	m_holdHint->setVisible(!hint.isEmpty());
+
+	/* Searching stopped (an error, or cancelled while reading): offer to
+	 * look again; manual corners whenever searching isn't working out */
+	m_holdRetry->setVisible(!detecting);
+	m_holdManual->setVisible(!detecting || slow);
+}
+
+QString ColorDock::detectHintText(ColorSession::DetectHint hint) const
+{
+	using H = ColorSession::DetectHint;
+	switch (hint) {
+	case H::None:
+		return QString();
+	case H::NotFound:
+		return tr_text("PTZ.Colour.Hold.Hint.NotFound");
+	case H::PartlyOutside:
+		return tr_text("PTZ.Colour.Hold.Hint.PartlyOutside");
+	case H::TooSmall:
+		return tr_text("PTZ.Colour.Hold.Hint.TooSmall");
+	case H::Colours:
+		return tr_text("PTZ.Colour.Hold.Hint.Colours");
+	case H::WrongSide:
+		return tr_text("PTZ.Colour.Hold.Hint.WrongSide");
+	case H::HoldStill:
+		return tr_text("PTZ.Colour.Hold.Hint.HoldStill");
+	case H::NoPicture:
+		return tr_text("PTZ.Colour.Hold.Hint.NoPicture");
+	}
+	return QString();
+}
+
+void ColorDock::showEvent(QShowEvent *event)
+{
+	QFrame::showEvent(event);
+	m_session->setDetectPaused(false);
+}
+
+void ColorDock::hideEvent(QHideEvent *event)
+{
+	QFrame::hideEvent(event);
+	m_session->setDetectPaused(true);
 }
 
 void ColorDock::onResultReady()
@@ -1038,6 +1190,7 @@ void ColorDock::populateResult()
 	m_saveAllButton->setVisible(can_save);
 	/* With no own shot the main save is the primary action */
 	m_saveAllButton->setDefault(can_save && !m_session->canSaveForShot());
+	m_adjustButton->setVisible(!m_session->isSaved());
 
 	m_detailsLabel->setText(detailsText());
 }

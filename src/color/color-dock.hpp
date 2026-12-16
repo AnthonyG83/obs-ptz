@@ -25,6 +25,17 @@
  *
  * Owns one ColorSession; never does heavy work itself.
  *
+ * Phase 2: the card is found automatically. The hold page shows a live
+ * read-only preview (frames about every 1.2 s, ColorSession::startDetecting)
+ * with the found outline, "Looking for the colour card…" / "Found it – hold
+ * it still", and goes on to read the card by itself once it is held steady
+ * (no corners page). If that takes long (ColorSession::detectSlow) a gentle
+ * hint from ColorSession::detectHint and "Place the corners myself" appear;
+ * that button opens the corners page with the last found corners. The
+ * result page offers "Corners look wrong? Adjust them". Searching pauses
+ * while the dock is hidden (show/hide events) and stops when the wizard
+ * leaves the hold page (the session leaves Detecting).
+ *
  * Phase 1 additions: a PageSaved page ("Done ... now uses this colour fix",
  * Check it, Calibrate another), ColorDock::instance() and calibrate() so the
  * PTZ dock's "Calibrate..." actions open this dock on a camera and shot.
@@ -56,11 +67,12 @@ public:
 	/* Wizard pages, in QStackedWidget index order */
 	enum Page {
 		PagePick = 0,  /* camera name, shot picker (presets + "All shots"), Start */
-		PageHoldChart, /* "Hold the colour card in the middle of the picture..." + Take picture */
+		PageHoldChart, /* "Hold the colour card...", live preview with the found outline, status,
+				  hint + "Place the corners myself" when slow, Look again after an error */
 		PageCorners,   /* ChartView editable, "Drag the four corners onto the card", Read colours, Retake */
 		PageWorking,   /* busy text for Capturing / Reading / Saving / Verifying */
 		PageResult,    /* accuracy word before -> after, advice cards, Details, Save for this shot /
-				  Save for all shots, Check again, Start over */
+				  Save for all shots, Take a new picture, Start over, Adjust corners */
 		PageSaved,     /* "Done. <camera> - <shot> now uses this colour fix", Check it, Calibrate another */
 		PageCount
 	};
@@ -90,7 +102,13 @@ private slots:
 	void onSaved(bool for_shot);
 	void onVerified();
 	void onError(const QString &message);
+	void onDetectionUpdated();
 	void updateLiveBanner();
+
+protected:
+	/* Pause the live search while nobody can see it */
+	void showEvent(QShowEvent *event) override;
+	void hideEvent(QHideEvent *event) override;
 
 private:
 	void buildUi();
@@ -102,6 +120,12 @@ private:
 	QWidget *buildSavedPage();
 	void showPage(Page page);
 	void showPageForState();
+	void updateHoldPage();
+	/* session search, paused straight away if hidden; settle_ms after
+	 * sending the camera to the shot (ColorSession::startDetecting) */
+	void startDetecting(int settle_ms = 0);
+	void updateCornersGrid(); /* grid of the session's chart on the corners page */
+	QString detectHintText(ColorSession::DetectHint hint) const;
 	void refreshCameraList();
 	void refreshShotList();
 	void selectCamera(PTZDevice *ptz);
@@ -154,6 +178,11 @@ private:
 
 	/* PageHoldChart */
 	QLabel *m_holdTitle = nullptr;
+	ChartView *m_holdView = nullptr; /* read-only live preview */
+	QLabel *m_holdStatus = nullptr;
+	QLabel *m_holdHint = nullptr;
+	QPushButton *m_holdRetry = nullptr;
+	QPushButton *m_holdManual = nullptr;
 
 	/* PageCorners */
 	ChartView *m_chartView = nullptr;
@@ -175,6 +204,7 @@ private:
 	QLabel *m_afterHint = nullptr;
 	QPushButton *m_saveShotButton = nullptr;
 	QPushButton *m_saveAllButton = nullptr;
+	QPushButton *m_adjustButton = nullptr;
 	QToolButton *m_detailsToggle = nullptr;
 	QWidget *m_details = nullptr;
 	QLabel *m_detailsLabel = nullptr;

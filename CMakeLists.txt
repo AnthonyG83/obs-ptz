@@ -134,6 +134,8 @@ target_sources(
     src/color/color-dock.hpp
     src/color/chart-view.cpp
     src/color/chart-view.hpp
+    src/color/chart-detect.cpp
+    src/color/chart-detect.hpp
 )
 
 option(ENABLE_USB_CAM "Enable USB camera support" ON)
@@ -194,12 +196,24 @@ endif()
 
 # Stand-alone tests for the colour maths (no OBS, no Qt). Off by default so
 # CI and packaging are unaffected: cmake -DENABLE_TESTS=ON, then ctest
-option(ENABLE_TESTS "Build the colour maths tests" OFF)
+option(ENABLE_TESTS "Build the colour maths and chart detection tests" OFF)
 if(ENABLE_TESTS)
   enable_testing()
   add_executable(ptz-color-tests tests/color/test_color_math.cpp src/color/color-math.cpp src/color/color-math.hpp)
   target_include_directories(ptz-color-tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
   add_test(NAME ptz-color-tests COMMAND ptz-color-tests ${CMAKE_SOURCE_DIR}/tests/color/golden)
+  # Chart detection on generated pictures; --quick keeps ctest to a few
+  # seconds, run without it for the full corpus
+  add_executable(
+    ptz-color-detect-tests
+    tests/color/test_chart_detect.cpp
+    src/color/chart-detect.cpp
+    src/color/chart-detect.hpp
+    src/color/color-math.cpp
+    src/color/color-math.hpp
+  )
+  target_include_directories(ptz-color-detect-tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+  add_test(NAME ptz-color-detect-tests COMMAND ptz-color-detect-tests --quick)
 endif()
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})

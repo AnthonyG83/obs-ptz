@@ -17,6 +17,8 @@
 #include <QMetaObject>
 #include <QSaveFile>
 #include <QThreadPool>
+#include <QTimer>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -62,6 +64,14 @@ bool quad_is_empty(const ptzcolor::Quad &q)
 	return true;
 }
 
+bool same_quad(const ptzcolor::Quad &a, const ptzcolor::Quad &b)
+{
+	for (size_t k = 0; k < a.size(); k++)
+		if (a[k].x != b[k].x || a[k].y != b[k].y)
+			return false;
+	return true;
+}
+
 bool quad_inside(const ptzcolor::Quad &q, int w, int h)
 {
 	for (const auto &p : q)
@@ -97,6 +107,7 @@ QJsonValue json_value(const std::string &json)
 
 /* Results of the worker jobs */
 struct ReadJob {
+	std::string chartId; /* the chart that was read */
 	ptzcolor::ReadResult reading;
 	ptzcolor::Model model;
 	ptzcolor::Evaluation evaluation;
@@ -108,6 +119,52 @@ struct VerifyJob {
 	bool ok = false;
 	ptzcolor::Evaluation evaluation;
 };
+
+/* Live search: a frame about every 1.2 s, "slow" after about 12 s, and
+ * this many frames in a row without a picture end the search */
+constexpr int kDetectIntervalMs = 1200;
+constexpr qint64 kDetectSlowMs = 12000;
+constexpr int kDetectNoFrameLimit = 2;
+
+/* The chart the shot was last calibrated with ("" if none or unknown) */
+std::string last_calibrated_chart(PTZDevice *ptz, int preset_id)
+{
+	QString json = ColorSession::presetCalibJson(ptz, preset_id);
+	if (json.isEmpty())
+		return std::string();
+	QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8());
+	if (!doc.isObject())
+		return std::string();
+	std::string id = doc.object().value(QStringLiteral("chart")).toString().toStdString();
+	return ptzcolor::findChart(id) ? id : std::string();
+}
+
+/* Session-only reason: the picked chart was not found but another one was */
+constexpr const char *kWrongChart = "wrong_chart";
+
+/* A grid that did not match the card is only blamed on the card when a
+ * card is likely there: found earlier in this search, or a match close to
+ * good enough. Bookshelves, tiles and an empty room also give grids that
+ * do not match, and the operator may not be holding the card up yet */
+constexpr double kNearlyCard = 0.3;
+
+ColorSession::DetectHint hint_for_reason(const std::string &reason, bool card_seen)
+{
+	using H = ColorSession::DetectHint;
+	if (reason == "partly_outside")
+		return H::PartlyOutside;
+	if (reason == "too_small")
+		return H::TooSmall;
+	if (reason == "shine")
+		return H::Colours;
+	if (reason == kWrongChart)
+		return H::WrongSide;
+	if (reason == "colour_mismatch")
+		return card_seen ? H::Colours : H::NotFound;
+	if (reason == "invalid_image")
+		return H::NoPicture;
+	return H::NotFound; /* no_candidates, no_lattice, anything new */
+}
 
 } // namespace
 
@@ -125,6 +182,9 @@ ColorSession::ColorSession(QObject *parent) : QObject(parent), m_life(std::make_
 {
 	qRegisterMetaType<ptzcolor::Quad>();
 	m_life->self = this;
+	m_detectTimer = new QTimer(this);
+	m_detectTimer->setInterval(kDetectIntervalMs);
+	connect(m_detectTimer, &QTimer::timeout, this, &ColorSession::detectTick);
 }
 
 ColorSession::~ColorSession()
@@ -187,6 +247,21 @@ bool ColorSession::start(PTZDevice *ptz, int preset_id)
 	m_lutPath.clear();
 	m_verification.reset();
 	m_quadFraction = savedQuad(ptz, m_presetId);
+	m_lastGoodFraction.reset();
+	m_foundFrame.reset();
+	m_foundImage = QImage();
+	m_liveFrame.reset();
+	m_detected.reset();
+	resetDetect();
+	m_detectImage = QImage();
+	if (!m_chartKnown) {
+		/* The corners page needs some grid before anything is found: the
+		 * chart this shot was calibrated with last time, else the default
+		 * (never the one a previous run happened to find). read() tries
+		 * every chart for corners placed by hand anyway */
+		std::string last = last_calibrated_chart(ptz, m_presetId);
+		m_chartId = last.empty() ? ptzcolor::defaultChart().id : last;
+	}
 	m_stable = State::Idle;
 	setState(State::Idle);
 
@@ -254,8 +329,12 @@ void ColorSession::onCaptured(std::shared_ptr<CapturedFrame> frame, bool for_ver
 		fail("PTZ.Colour.Error.NoFrame");
 		return;
 	}
+	/* m_quad and the result's corners are in pixels of the previous frame */
+	if (m_frame)
+		rescaleQuads(m_frame->width, m_frame->height, frame->width, frame->height);
 	m_frame = frame;
 	m_image = image;
+	m_detected.reset(); /* another frame: corners are read the usual way */
 	emit frameReady(m_image);
 
 	const ptzcolor::ChartDef *chart = ptzcolor::findChart(m_chartId);
@@ -263,18 +342,20 @@ void ColorSession::onCaptured(std::shared_ptr<CapturedFrame> frame, bool for_ver
 		chart = &ptzcolor::defaultChart();
 
 	if (!for_verify) {
-		/* Corners: keep the current ones if they still fit this frame, else
-		 * the saved ones, else a centred default */
+		/* Corners: keep the current ones (rescaled above if the frame size
+		 * changed) if they fit this frame, else the last found or saved
+		 * ones, else a centred default */
 		if (quad_is_empty(m_quad) || !quad_inside(m_quad, frame->width, frame->height)) {
 			ptzcolor::Quad q = centredQuad(frame->width, frame->height, *chart);
-			if (m_quadFraction) {
-				ptzcolor::Quad f = *m_quadFraction;
-				for (auto &p : f) {
-					p.x *= frame->width;
-					p.y *= frame->height;
-				}
-				if (quad_inside(f, frame->width, frame->height))
+			/* The last found corners first, then the saved ones */
+			for (const auto &frac : {m_lastGoodFraction, m_quadFraction}) {
+				if (!frac)
+					continue;
+				ptzcolor::Quad f = fromFraction(*frac, frame->width, frame->height);
+				if (quad_inside(f, frame->width, frame->height)) {
 					q = f;
+					break;
+				}
 			}
 			m_quad = q;
 		}
@@ -320,6 +401,8 @@ void ColorSession::setQuad(const ptzcolor::Quad &quad)
 {
 	if (m_state != State::PlaceCorners && m_state != State::ShowResult && m_state != State::Idle)
 		return;
+	if (m_detected && !same_quad(quad, m_detected->quad))
+		m_detected.reset(); /* corners moved by hand */
 	m_quad = quad;
 	if (m_state == State::ShowResult)
 		setState(State::PlaceCorners);
@@ -328,8 +411,15 @@ void ColorSession::setQuad(const ptzcolor::Quad &quad)
 
 void ColorSession::setChart(const std::string &chart_id)
 {
-	if (ptzcolor::findChart(chart_id))
+	if (ptzcolor::findChart(chart_id)) {
 		m_chartId = chart_id;
+		m_chartKnown = true;
+	}
+}
+
+void ColorSession::setChartAutomatic()
+{
+	m_chartKnown = false;
 }
 
 void ColorSession::setMode(ptzcolor::FitMode mode)
@@ -344,7 +434,7 @@ void ColorSession::setCurrentKelvin(std::optional<double> kelvin)
 
 bool ColorSession::read()
 {
-	if ((m_state != State::PlaceCorners && m_state != State::ShowResult) || !m_frame)
+	if ((m_state != State::PlaceCorners && m_state != State::ShowResult && m_state != State::Detecting) || !m_frame)
 		return false;
 	const ptzcolor::ChartDef *chart = ptzcolor::findChart(m_chartId);
 	if (!chart)
@@ -358,9 +448,38 @@ bool ColorSession::read()
 	ptzcolor::Quad quad = m_quad;
 	ptzcolor::FitMode mode = m_mode;
 	std::optional<double> kelvin = m_kelvin;
-	workerPool()->start([life, gen, frame, quad, chart, mode, kelvin]() {
+	/* Corners the detector found (and nobody moved): its patches, in the
+	 * orientation it checked while leaving out clipped, covered and uneven
+	 * patches. readRegion() would choose the orientation again by its own
+	 * score, which a clipped or covered patch can mislead */
+	std::optional<ptzcolor::DetectResult> detected;
+	if (m_detected && same_quad(m_detected->quad, quad) && ptzcolor::findChart(m_detected->chartId))
+		detected = m_detected;
+	/* Corners placed by hand with "Any card": try every chart */
+	const bool any_chart = !detected && !m_chartKnown;
+	workerPool()->start([life, gen, frame, quad, chart, mode, kelvin, detected, any_chart]() {
 		auto job = std::make_shared<ReadJob>();
-		job->reading = ptzcolor::readRegion(frame->view(), quad, *chart);
+		if (detected) {
+			const ptzcolor::ChartDef *found = ptzcolor::findChart(detected->chartId);
+			job->chartId = found->id;
+			job->reading.ok = true;
+			job->reading.measured = detected->measured;
+			job->reading.spots = ptzcolor::samplePatches(frame->view(), detected->quad, *found).spots;
+			job->reading.quad = detected->quad;
+			job->reading.order = detected->order;
+			job->reading.score = detected->score;
+		} else if (any_chart) {
+			for (const ptzcolor::ChartDef &c : ptzcolor::charts()) {
+				ptzcolor::ReadResult r = ptzcolor::readRegion(frame->view(), quad, c);
+				if (r.ok && (!job->reading.ok || r.score < job->reading.score)) {
+					job->reading = std::move(r);
+					job->chartId = c.id;
+				}
+			}
+		} else {
+			job->chartId = chart->id;
+			job->reading = ptzcolor::readRegion(frame->view(), quad, *chart);
+		}
 		if (job->reading.ok && !job->reading.measured.empty()) {
 			job->model = ptzcolor::fit(job->reading.measured, mode);
 			job->evaluation = ptzcolor::evaluate(job->reading.measured, job->model);
@@ -376,6 +495,7 @@ bool ColorSession::read()
 				self->fail("PTZ.Colour.Error.Outside");
 				return;
 			}
+			self->m_chartId = job->chartId;
 			self->m_reading = job->reading;
 			self->m_model = job->model;
 			self->m_evaluation = job->evaluation;
@@ -387,6 +507,9 @@ bool ColorSession::read()
 			self->m_verification.reset();
 			/* Same corners, in the order the card was really held */
 			self->m_quad = job->reading.quad;
+			if (self->m_frame)
+				self->m_lastGoodFraction =
+					toFraction(self->m_quad, self->m_frame->width, self->m_frame->height);
 			self->setState(State::ShowResult);
 			emit self->quadChanged(self->m_quad);
 			emit self->resultReady();
@@ -472,14 +595,13 @@ void ColorSession::finishSave(bool for_shot, bool file_ok, const QString &path)
 
 	QString model_json = QString::fromStdString(m_model.toJson());
 
-	/* Corners as fractions of the frame, so they survive a resolution change */
+	/* Corners as fractions of the frame, so they survive a resolution change.
+	 * These are the corners that produced the result (found or dragged);
+	 * the next calibration of this shot starts searching there */
 	ptzcolor::Quad frac = m_reading.quad;
-	if (m_frame && m_frame->width > 0 && m_frame->height > 0) {
-		for (auto &p : frac) {
-			p.x /= m_frame->width;
-			p.y /= m_frame->height;
-		}
-	}
+	if (m_frame)
+		frac = toFraction(frac, m_frame->width, m_frame->height);
+	m_quadFraction = frac;
 	QString quad_json = QString::fromStdString(ptzcolor::quadToJson(frac));
 
 	if (for_shot) {
@@ -535,7 +657,7 @@ bool ColorSession::verify()
 
 void ColorSession::cancel()
 {
-	m_generation++;
+	m_generation++; /* also drops a live search; setState stops its timer */
 	m_stable = State::Idle;
 	setState(State::Idle);
 }
@@ -543,7 +665,8 @@ void ColorSession::cancel()
 void ColorSession::fail(const char *locale_key)
 {
 	State back = m_stable;
-	if (back == State::Capturing || back == State::Reading || back == State::Saving || back == State::Verifying)
+	if (back == State::Capturing || back == State::Reading || back == State::Saving || back == State::Verifying ||
+	    back == State::Detecting)
 		back = State::Idle;
 	setState(back);
 	emit error(text(locale_key));
@@ -686,6 +809,338 @@ void ColorSession::setState(State s)
 {
 	if (m_state == s)
 		return;
+	if (s != State::Detecting) {
+		m_detectTimer->stop();
+		m_detectPaused = false;
+	}
 	m_state = s;
 	emit stateChanged(s);
+}
+
+/* ------------------------------------------------------------------ automatic chart finding */
+
+ptzcolor::Quad ColorSession::toFraction(const ptzcolor::Quad &q, int w, int h)
+{
+	ptzcolor::Quad f = q;
+	if (w <= 0 || h <= 0)
+		return f;
+	for (auto &p : f) {
+		p.x /= w;
+		p.y /= h;
+	}
+	return f;
+}
+
+ptzcolor::Quad ColorSession::fromFraction(const ptzcolor::Quad &q, int w, int h)
+{
+	ptzcolor::Quad f = q;
+	for (auto &p : f) {
+		p.x *= w;
+		p.y *= h;
+	}
+	return f;
+}
+
+void ColorSession::rescaleQuads(int from_w, int from_h, int to_w, int to_h)
+{
+	if (from_w <= 0 || from_h <= 0 || (from_w == to_w && from_h == to_h))
+		return;
+	if (!quad_is_empty(m_quad))
+		m_quad = fromFraction(toFraction(m_quad, from_w, from_h), to_w, to_h);
+	if (m_hasResult) {
+		m_reading.quad = fromFraction(toFraction(m_reading.quad, from_w, from_h), to_w, to_h);
+		for (auto &kv : m_reading.spots) {
+			kv.second.x = kv.second.x * to_w / from_w;
+			kv.second.y = kv.second.y * to_h / from_h;
+		}
+	}
+}
+
+void ColorSession::resetDetect()
+{
+	m_tracker.reset();
+	m_detectFound = false;
+	m_detectQuad = ptzcolor::Quad{};
+	m_detectChartId.clear();
+	m_detectSlow = false;
+	m_detectHint = DetectHint::None;
+	m_detectNoFrame = 0;
+}
+
+bool ColorSession::startDetecting(int settle_ms)
+{
+	if (m_state == State::Detecting)
+		return true;
+	if (m_state != State::Idle && m_state != State::PlaceCorners && m_state != State::ShowResult)
+		return false;
+	if (!m_device) {
+		emit error(text("PTZ.Colour.Error.CameraGone"));
+		return false;
+	}
+	/* Errors while looking go back here (the hold page, or the result
+	 * page for a retake) */
+	m_stable = m_state;
+	m_generation++; /* drops anything still running for the previous step */
+	resetDetect();
+	/* Frames of an earlier search are out of date (the camera, its
+	 * settings or the light may have changed since): manual corners use
+	 * this search's frames only. The last found corners stay, as the
+	 * place to look first and the corners to start from */
+	m_foundFrame.reset();
+	m_foundImage = QImage();
+	m_liveFrame.reset();
+	m_detected.reset();
+	m_detectSettleMs = std::max(0, settle_ms);
+	m_detectSettleClock.start();
+	m_detectClock.start();
+	m_detectPaused = false;
+	setState(State::Detecting);
+	emit detectionUpdated();
+	m_detectTimer->start();
+	detectTick(); /* the first frame straight away */
+	return true;
+}
+
+void ColorSession::setDetectPaused(bool paused)
+{
+	if (m_state != State::Detecting || paused == m_detectPaused)
+		return;
+	m_detectPaused = paused;
+	if (paused) {
+		m_detectTimer->stop();
+		return;
+	}
+	/* Time hidden doesn't count towards "slow" */
+	m_detectClock.restart();
+	m_detectTimer->start();
+	detectTick();
+}
+
+void ColorSession::detectTick()
+{
+	if (m_state != State::Detecting || m_detectPaused) {
+		m_detectTimer->stop();
+		return;
+	}
+	/* Never more than one frame or search at a time; a slow search just
+	 * skips ticks */
+	if (m_detectCaptureBusy || m_detectJobs > 0)
+		return;
+	OBSSourceAutoRelease source = camera_source(m_device);
+	if (!source) {
+		fail("PTZ.Colour.Error.NoSource");
+		return;
+	}
+	OBSSourceAutoRelease filter = ptz_color_filter_ensure_first(source);
+	if (!filter) {
+		fail("PTZ.Colour.Error.NoFrame");
+		return;
+	}
+	/* Same rule as capture(): turning it on would also switch its
+	 * correction on, so the operator does that */
+	if (!obs_source_enabled(filter)) {
+		fail("PTZ.Colour.Error.FilterOff");
+		return;
+	}
+	quint64 gen = m_generation;
+	m_detectCaptureBusy = true;
+	m_detectAskedSettled = m_detectSettleClock.isValid() && m_detectSettleClock.elapsed() >= m_detectSettleMs;
+	QPointer<ColorSession> self(this);
+	ptz_color_filter_request_capture(filter, [self, gen](std::shared_ptr<CapturedFrame> frame) {
+		if (!self)
+			return;
+		/* Called exactly once per request, so the flag is always cleared */
+		self->m_detectCaptureBusy = false;
+		if (self->m_generation != gen || self->m_state != State::Detecting)
+			return;
+		self->onDetectFrame(std::move(frame));
+	});
+}
+
+void ColorSession::onDetectFrame(std::shared_ptr<CapturedFrame> frame)
+{
+	QImage image = frame ? frame_to_image(*frame) : QImage();
+	if (!frame || image.isNull()) {
+		/* One missed frame can happen (a scene switch); several in a row
+		 * means the camera isn't showing anywhere */
+		if (++m_detectNoFrame >= kDetectNoFrameLimit)
+			fail("PTZ.Colour.Error.NoFrame");
+		return;
+	}
+	m_detectNoFrame = 0;
+	m_liveFrame = frame;
+
+	/* Search near the last found corners, else where the card was for
+	 * this shot last time */
+	std::optional<ptzcolor::Quad> hint;
+	if (m_lastGoodFraction)
+		hint = fromFraction(*m_lastGoodFraction, frame->width, frame->height);
+	else if (m_quadFraction)
+		hint = fromFraction(*m_quadFraction, frame->width, frame->height);
+	std::vector<std::string> chart_ids;
+	if (m_chartKnown)
+		chart_ids.push_back(m_chartId);
+
+	quint64 gen = m_generation;
+	auto life = m_life;
+	m_detectJobs++;
+	workerPool()->start([life, gen, frame, image, hint, chart_ids]() {
+		ptzcolor::DetectResult result;
+		try {
+			ptzcolor::DetectOptions opt;
+			opt.chartIds = chart_ids;
+			ptzcolor::Quad hint_quad{};
+			if (hint) {
+				hint_quad = *hint;
+				opt.hint = &hint_quad;
+			}
+			result = ptzcolor::detectChart(frame->view(), opt);
+			/* The picked chart did not match: is the other side up? */
+			if (!result.found && result.reason == "colour_mismatch" && !chart_ids.empty()) {
+				ptzcolor::DetectOptions any = opt;
+				any.chartIds.clear();
+				ptzcolor::DetectResult other = ptzcolor::detectChart(frame->view(), any);
+				if (other.found &&
+				    std::find(chart_ids.begin(), chart_ids.end(), other.chartId) == chart_ids.end())
+					result.reason = kWrongChart;
+			}
+		} catch (...) {
+			/* Always report back, or the search would never run again */
+			result = ptzcolor::DetectResult();
+			result.reason = "invalid_image";
+		}
+		postBack(life, [life, gen, result, frame, image]() {
+			ColorSession *self = life->self;
+			if (!self)
+				return;
+			self->m_detectJobs--;
+			if (self->m_generation != gen || self->m_state != State::Detecting)
+				return;
+			self->onDetectResult(result, frame, image);
+		});
+	});
+}
+
+void ColorSession::onDetectResult(const ptzcolor::DetectResult &result, std::shared_ptr<CapturedFrame> frame,
+				  const QImage &image)
+{
+	/* Only a chart we can read counts, and only the picked one when the
+	 * operator chose it */
+	bool found = result.found && ptzcolor::findChart(result.chartId) &&
+		     (!m_chartKnown || result.chartId == m_chartId);
+	ptzcolor::DetectResult r = result;
+	if (!found) {
+		r.found = false;
+		if (r.reason.empty() || result.found)
+			r.reason = result.found ? "colour_mismatch" : "no_candidates";
+	}
+	/* Found earlier in this search (before this result is counted) */
+	const bool seen_before = m_tracker.hasQuad();
+	/* Right after a recall the camera may still be moving or adjusting:
+	 * show what is found, but only frames asked for after settling count
+	 * towards "steady" */
+	if (m_detectAskedSettled)
+		m_tracker.push(r);
+	else
+		m_tracker.reset();
+
+	m_detectImage = image;
+	m_detectFound = found;
+	if (found) {
+		m_detectQuad = r.quad;
+		m_detectChartId = r.chartId;
+		m_foundFrame = frame;
+		m_foundImage = image;
+		m_lastGoodFraction = toFraction(r.quad, frame->width, frame->height);
+		m_detectHint = DetectHint::HoldStill;
+	} else {
+		m_detectHint = hint_for_reason(r.reason, seen_before || m_foundFrame || r.confidence >= kNearlyCard);
+	}
+	bool steady = found && m_tracker.steady();
+	if (!steady && m_detectClock.isValid() && m_detectClock.elapsed() >= kDetectSlowMs)
+		m_detectSlow = true;
+	emit detectionUpdated();
+	if (!steady)
+		return;
+
+	/* Held steady: read the card on the frame it was found in, with the
+	 * patches the detector read there */
+	m_detectTimer->stop();
+	m_frame = m_foundFrame;
+	m_image = m_foundImage;
+	m_quad = m_detectQuad;
+	m_detected = r;
+	if (!m_detectChartId.empty())
+		m_chartId = m_detectChartId;
+	m_hasResult = false;
+	m_saved = false;
+	m_verification.reset();
+	emit frameReady(m_image);
+	emit quadChanged(m_quad);
+	if (!read()) {
+		/* Should not happen; let the operator check the corners */
+		m_stable = State::PlaceCorners;
+		setState(State::PlaceCorners);
+		emit quadChanged(m_quad);
+	}
+}
+
+bool ColorSession::placeCornersManually()
+{
+	if (m_state != State::Detecting && m_state != State::Idle)
+		return false;
+	if (m_state == State::Detecting) {
+		m_generation++; /* drop the search in flight */
+		setState(State::Idle);
+	}
+	/* The frame the chart was last found in during this search (its
+	 * corners fit it), else this search's newest frame, else take a
+	 * picture first (the Phase 1 way). startDetecting() drops the frames
+	 * of earlier searches */
+	std::shared_ptr<CapturedFrame> frame = m_foundFrame ? m_foundFrame : m_liveFrame;
+	QImage image;
+	if (frame)
+		image = frame == m_foundFrame ? m_foundImage : frame_to_image(*frame);
+	if (!frame || image.isNull())
+		return capture();
+
+	if (!m_chartKnown && !m_detectChartId.empty())
+		m_chartId = m_detectChartId;
+	const ptzcolor::ChartDef *chart = ptzcolor::findChart(m_chartId);
+	if (!chart)
+		chart = &ptzcolor::defaultChart();
+	m_frame = frame;
+	m_image = image;
+	m_detected.reset();
+	ptzcolor::Quad q = centredQuad(frame->width, frame->height, *chart);
+	for (const auto &frac : {m_lastGoodFraction, m_quadFraction}) {
+		if (!frac)
+			continue;
+		ptzcolor::Quad f = fromFraction(*frac, frame->width, frame->height);
+		if (quad_inside(f, frame->width, frame->height)) {
+			q = f;
+			break;
+		}
+	}
+	m_quad = q;
+	m_hasResult = false;
+	m_saved = false;
+	m_verification.reset();
+	m_stable = State::PlaceCorners;
+	emit frameReady(m_image);
+	setState(State::PlaceCorners);
+	emit quadChanged(m_quad);
+	return true;
+}
+
+bool ColorSession::adjustCorners()
+{
+	if (m_state != State::ShowResult || !m_hasResult || !m_frame || m_image.isNull())
+		return false;
+	m_quad = m_reading.quad;
+	m_stable = State::PlaceCorners;
+	emit frameReady(m_image);
+	setState(State::PlaceCorners);
+	emit quadChanged(m_quad);
+	return true;
 }

@@ -114,7 +114,18 @@ void ChartView::setEditable(bool editable)
 	m_editable = editable;
 	if (!editable)
 		m_dragHandle = -1;
+	setFocusPolicy(editable ? Qt::StrongFocus : Qt::NoFocus);
 	setCursor(Qt::ArrowCursor);
+	update();
+}
+
+void ChartView::setQuadVisible(bool visible)
+{
+	if (m_quadVisible == visible)
+		return;
+	m_quadVisible = visible;
+	if (!visible)
+		m_dragHandle = -1;
 	update();
 }
 
@@ -178,7 +189,7 @@ bool ChartView::quadInsideImage(const ptzcolor::Quad &q) const
 
 int ChartView::handleAt(const QPointF &widget_pos) const
 {
-	if (!m_editable || m_image.isNull())
+	if (!m_editable || !m_quadVisible || m_image.isNull())
 		return -1;
 	int best = -1;
 	double best_d = kHitRadius;
@@ -205,6 +216,8 @@ void ChartView::paintEvent(QPaintEvent *)
 	QPointF o = viewOffset();
 	QRectF target(o.x(), o.y(), m_image.width() * s, m_image.height() * s);
 	p.drawImage(target, m_image);
+	if (!m_quadVisible)
+		return;
 	p.setRenderHint(QPainter::Antialiasing, true);
 
 	ptzcolor::Homography h = ptzcolor::homography(m_quad);
@@ -385,7 +398,7 @@ void ChartView::mouseReleaseEvent(QMouseEvent *event)
 
 void ChartView::keyPressEvent(QKeyEvent *event)
 {
-	if (!m_editable || m_image.isNull()) {
+	if (!m_editable || !m_quadVisible || m_image.isNull()) {
 		QWidget::keyPressEvent(event);
 		return;
 	}
