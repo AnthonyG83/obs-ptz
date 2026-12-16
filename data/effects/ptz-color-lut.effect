@@ -1,0 +1,91 @@
+// Camera colour: 3D colour correction for the "ptz_color_filter" filter
+// (src/color/color-filter.cpp). Modelled on OBS's color_grade_filter.effect.
+//
+// image       the pre-correction frame (the filter's texrender texture).
+//             It is bound through its sRGB view, so samples are LINEAR and
+//             premultiplied by alpha; the framebuffer has sRGB conversion
+//             enabled, so the shader also returns linear values.
+// clut_3d     size^3 volume from ptzcolor::bakeLut(), x = red, y = green,
+//             z = blue, values are ENCODED (sRGB) 0..1, bound without sRGB
+//             conversion
+// clut_amount 0..1 blend toward the corrected colour (filter "amount"),
+//             done in encoded space like ptzcolor::apply(model, enc, amount)
+// clut_scale  (size - 1) / size   and   clut_offset  0.5 / size, so that
+//             encoded 0 and 1 land on the centres of the first/last texels
+//
+// The LUT works on encoded (non-linear) values, like the .cube it matches,
+// so the shader encodes before the lookup and decodes after.
+
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform texture3d clut_3d;
+uniform float clut_amount;
+uniform float3 clut_scale;
+uniform float3 clut_offset;
+
+sampler_state textureSampler {
+	Filter    = Linear;
+	AddressU  = Clamp;
+	AddressV  = Clamp;
+};
+
+sampler_state lutSampler {
+	Filter    = Linear;
+	AddressU  = Clamp;
+	AddressV  = Clamp;
+	AddressW  = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData vert_out;
+	vert_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	vert_out.uv  = v_in.uv;
+	return vert_out;
+}
+
+float srgb_linear_to_nonlinear_channel(float u)
+{
+	return (u <= 0.0031308) ? (12.92 * u) : ((1.055 * pow(u, 1.0 / 2.4)) - 0.055);
+}
+
+float3 srgb_linear_to_nonlinear(float3 v)
+{
+	return float3(srgb_linear_to_nonlinear_channel(v.r), srgb_linear_to_nonlinear_channel(v.g),
+		      srgb_linear_to_nonlinear_channel(v.b));
+}
+
+float srgb_nonlinear_to_linear_channel(float u)
+{
+	return (u <= 0.04045) ? (u / 12.92) : pow((u + 0.055) / 1.055, 2.4);
+}
+
+float3 srgb_nonlinear_to_linear(float3 v)
+{
+	return float3(srgb_nonlinear_to_linear_channel(v.r), srgb_nonlinear_to_linear_channel(v.g),
+		      srgb_nonlinear_to_linear_channel(v.b));
+}
+
+float4 PSLut(VertData v_in) : TARGET
+{
+	float4 rgba = image.Sample(textureSampler, v_in.uv);
+	float3 lin = rgba.rgb * ((rgba.a > 0.0) ? (1.0 / rgba.a) : 0.0);
+	float3 enc = srgb_linear_to_nonlinear(saturate(lin));
+	float3 corrected = clut_3d.Sample(lutSampler, enc * clut_scale + clut_offset).rgb;
+	enc = saturate(lerp(enc, corrected, clut_amount));
+	return float4(srgb_nonlinear_to_linear(enc) * rgba.a, rgba.a);
+}
+
+technique Draw
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSLut(v_in);
+	}
+}

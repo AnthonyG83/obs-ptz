@@ -36,6 +36,8 @@
 #include "ptz-list-model.hpp"
 #include "settings.hpp"
 #include "ptz-picture.hpp"
+#include "color/color-dock.hpp"
+#include "color/color-filter.hpp"
 #include "ptz.h"
 
 const char *ptz_joy_action_axis_names[PTZ_JOY_ACTION_LAST_VALUE] = {"None",
@@ -56,6 +58,17 @@ void ptz_load_controls(void)
 
 	if (!obs_frontend_add_dock_by_id("ptz-hall-dock", obs_module_text("PTZ.Dock.Name"), ctrls))
 		blog(LOG_ERROR, "failed to add PTZ controls dock");
+
+	/* The Camera colour dock follows the camera picked in the PTZ dock */
+	auto *colour = new ColorDock(main_window);
+	QObject::connect(ctrls, &PTZControls::currentDeviceChanged, colour, &ColorDock::setDevice);
+	colour->setDevice(ctrls->currentDevice());
+	if (!obs_frontend_add_dock_by_id("ptz-hall-colour-dock", obs_module_text("PTZ.Colour.Dock.Name"), colour)) {
+		blog(LOG_ERROR, "failed to add Camera colour dock");
+		/* Without a dock ColorDock::instance() must be nullptr, so
+		 * "Calibrate" falls back to the colour app's page */
+		delete colour;
+	}
 
 	obs_frontend_pop_ui_translation();
 }
@@ -1097,6 +1110,7 @@ void PTZControls::currentChanged(QModelIndex current, QModelIndex previous)
 	}
 
 	updateMoveControls();
+	emit currentDeviceChanged(ptz);
 }
 
 void PTZControls::settingsChanged()
@@ -1174,6 +1188,7 @@ void PTZControls::on_presetListView_customContextMenuRequested(const QPoint &pos
 	int preset_id = presetIndexToId(index);
 	QAction *rememberAction = nullptr, *autosaveAction = nullptr, *undoAction = nullptr;
 	QAction *lutAction = nullptr, *lutClearAction = nullptr, *calibrateAction = nullptr;
+	QAction *removeColourAction = nullptr;
 	if (index.isValid()) {
 		presetContext.addAction(ui->actionPresetRename);
 		presetContext.addAction(ui->actionPresetSave);
@@ -1195,14 +1210,22 @@ void PTZControls::on_presetListView_customContextMenuRequested(const QPoint &pos
 			if (ptz->canUndoAutosave(preset_id))
 				undoAction = presetContext.addAction(obs_module_text("PTZ.Preset.UndoAutosave"));
 			QString lut = ptz->presetLut(preset_id);
-			lutAction = presetContext.addAction(lut.isEmpty()
-								    ? QString(obs_module_text("PTZ.Preset.SetLut"))
-								    : QString(obs_module_text("PTZ.Preset.ChangeLut"))
-									      .arg(QFileInfo(lut).fileName()));
+			/* A camera that uses the Camera colour filter gets its fixes
+			 * from "Calibrate"; picking a .cube is only offered there
+			 * to change or clear one the shot already has */
+			OBSSourceAutoRelease source = obs_get_source_by_name(QT_TO_UTF8(ptz->objectName()));
+			OBSSourceAutoRelease colour_filter = ptz_color_filter_find(source);
+			if (!colour_filter || !lut.isEmpty())
+				lutAction = presetContext.addAction(
+					lut.isEmpty() ? QString(obs_module_text("PTZ.Preset.SetLut"))
+						      : QString(obs_module_text("PTZ.Preset.ChangeLut"))
+								.arg(QFileInfo(lut).fileName()));
 			if (!lut.isEmpty())
 				lutClearAction = presetContext.addAction(obs_module_text("PTZ.Preset.ClearLut"));
-			if (!ptz->calibrateUrl().isEmpty())
+			if (ColorDock::instance() || !ptz->calibrateUrl().isEmpty())
 				calibrateAction = presetContext.addAction(obs_module_text("PTZ.Preset.Calibrate"));
+			if (!ColorSession::presetModelJson(ptz, preset_id).isEmpty())
+				removeColourAction = presetContext.addAction(obs_module_text("PTZ.Colour.Menu.Remove"));
 		}
 	}
 	presetContext.addAction(ui->actionPresetAdd);
@@ -1227,6 +1250,20 @@ void PTZControls::on_presetListView_customContextMenuRequested(const QPoint &pos
 		ptz->setPresetLut(preset_id, QString());
 	} else if (action == calibrateAction) {
 		openCalibrate(ptz, preset_id);
+	} else if (action == removeColourAction) {
+		QMessageBox box(this);
+		box.setIcon(QMessageBox::Question);
+		box.setWindowTitle(obs_module_text("PTZ.Colour.Menu.RemoveTitle"));
+		QString name = ptz->presetName(preset_id);
+		if (name.isEmpty())
+			name = QString(obs_module_text("PTZ.Colour.Shot.Numbered")).arg(preset_id + 1);
+		box.setText(QString(obs_module_text("PTZ.Colour.Menu.RemoveText")).arg(name));
+		QPushButton *remove =
+			box.addButton(obs_module_text("PTZ.Colour.Menu.RemoveButton"), QMessageBox::DestructiveRole);
+		box.addButton(obs_module_text("PTZ.Colour.Cancel"), QMessageBox::RejectRole);
+		box.exec();
+		if (box.clickedButton() == remove)
+			ColorSession::clearShot(ptz, preset_id);
 	}
 	SaveConfig();
 }
@@ -1283,7 +1320,7 @@ void PTZControls::on_cameraList_customContextMenuRequested(const QPoint &pos)
 			restoreAction = context.addAction(obs_module_text("PTZ.Picture.RestoreHall"));
 			checkAction = context.addAction(obs_module_text("PTZ.Picture.Check"));
 		}
-		if (!ptz->calibrateUrl().isEmpty())
+		if (ColorDock::instance() || !ptz->calibrateUrl().isEmpty())
 			calibrateAction = context.addAction(obs_module_text("PTZ.Dock.Calibrate"));
 	}
 	context.addAction(ui->actionProperties);
@@ -1562,7 +1599,15 @@ void PTZControls::onPresetAutosaved(int preset_id)
 
 void PTZControls::openCalibrate(PTZDevice *ptz, int preset_id)
 {
-	if (!ptz || ptz->calibrateUrl().isEmpty())
+	if (!ptz)
+		return;
+	/* The Camera colour dock does the calibration now. The colour app's
+	 * page address is only used if the dock is missing */
+	if (ColorDock *dock = ColorDock::instance()) {
+		dock->calibrate(ptz, preset_id);
+		return;
+	}
+	if (ptz->calibrateUrl().isEmpty())
 		return;
 	QUrl url(ptz->calibrateUrl());
 	/* Tell the colour app which camera and shot this is, so it can send

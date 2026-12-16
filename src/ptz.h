@@ -24,6 +24,9 @@ extern void ptz_load_devices(void);
 extern void ptz_unload_devices(void);
 extern void ptz_load_action_source(void);
 extern void ptz_load_controls(void);
+extern void ptz_load_color(void); /* src/color/color-filter.cpp */
+/* Waits for colour calibration worker jobs (src/color/color-session.cpp) */
+extern void ptz_unload_color(void);
 extern void ptz_load_settings(void);
 extern void ptz_websocket_register(void);
 extern void ptz_websocket_unregister(void);

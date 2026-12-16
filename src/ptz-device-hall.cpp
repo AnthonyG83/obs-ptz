@@ -13,9 +13,12 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <obs.hpp>
+#include <vector>
 #include <obs-frontend-api.h>
 #include "ptz-device.hpp"
 #include "ptz.h"
+#include "color/color-filter.hpp"
+#include "color/color-session.hpp"
 
 static QString variant_to_json(const QVariantMap &map)
 {
@@ -118,6 +121,13 @@ void PTZDevice::setPresetLut(int preset_id, const QString &path)
 	QString old_path = presetLut(preset_id);
 	QVariantMap m;
 	m["lut_path"] = path;
+	/* Only one colour fix per shot: a .cube picked for this shot replaces
+	 * the shot's own Camera colour fix */
+	if (!path.isEmpty() && !ColorSession::presetModelJson(this, preset_id).isEmpty()) {
+		m["color_model_json"] = QString();
+		m["calib_json"] = QString();
+		ptz_info("shot %d: a picked LUT replaces its Camera colour fix", preset_id);
+	}
 	m_presetsModel.updatePreset(preset_id, m);
 	if (preset_id == last_recalled_preset)
 		applyPresetLut(preset_id, old_path);
@@ -126,8 +136,12 @@ void PTZDevice::setPresetLut(int preset_id, const QString &path)
 void PTZDevice::setLutDefaultPath(const QString &path)
 {
 	lut_default_path = path;
-	if (last_recalled_preset < 0 || presetLut(last_recalled_preset).isEmpty())
-		applyPresetLut(last_recalled_preset);
+	/* The same for the camera's default: the newest choice wins */
+	if (!path.isEmpty() && !color_model_default_json.isEmpty()) {
+		color_model_default_json.clear();
+		ptz_info("a default LUT replaces the camera's default Camera colour fix");
+	}
+	applyPresetLut(last_recalled_preset);
 }
 
 bool PTZDevice::presetAutosaveAllowed(int preset_id)
@@ -210,6 +224,38 @@ static void clear_lut_filter(obs_source_t *filter)
 	blog(LOG_INFO, "[obs-ptz] LUT cleared on filter '%s'", obs_source_get_name(filter));
 }
 
+QStringList PTZDevice::handPickedLutFilters(bool disable)
+{
+	QStringList names;
+	OBSSourceAutoRelease source = obs_get_source_by_name(QT_TO_UTF8(objectName()));
+	if (!source)
+		return names;
+	std::vector<OBSSource> filters;
+	auto cb = [](obs_source_t *, obs_source_t *filter, void *param) {
+		if (strcmp(obs_source_get_unversioned_id(filter), "clut_filter") == 0 && obs_source_enabled(filter))
+			static_cast<std::vector<OBSSource> *>(param)->push_back(OBSSource(filter));
+	};
+	obs_source_enum_filters(source, cb, &filters);
+	for (const OBSSource &filter : filters) {
+		OBSDataAutoRelease fs = obs_source_get_settings(filter);
+		QString current = QString::fromUtf8(obs_data_get_string(fs, "image_path"));
+		QString managed = QString::fromUtf8(obs_data_get_string(fs, lut_key_managed_path));
+		/* Empty: passes the picture through. Managed, a shot's or the
+		 * default .cube: recall already decides per shot (older builds
+		 * did not record the managed path, hence the path matches) */
+		if (current.isEmpty() || current == managed || current == lut_default_path ||
+		    m_presetsModel.find("lut_path", current) >= 0)
+			continue;
+		names << QString::fromUtf8(obs_source_get_name(filter));
+		if (disable) {
+			obs_source_set_enabled(filter, false);
+			ptz_info("turned off the hand-picked LUT '%s' in filter '%s' on '%s'", QT_TO_UTF8(current),
+				 obs_source_get_name(filter), QT_TO_UTF8(objectName()));
+		}
+	}
+	return names;
+}
+
 void PTZDevice::updateLutConfig(const QString &filter_name, const QString &default_path)
 {
 	bool first = !lut_config_loaded;
@@ -243,6 +289,12 @@ void PTZDevice::updateLutConfig(const QString &filter_name, const QString &defau
 	} else {
 		lut_default_path = default_path;
 	}
+	/* A default LUT chosen in the camera settings replaces the camera's
+	 * default Camera colour fix, so only one correction applies */
+	if (default_changed && !lut_default_path.isEmpty() && !color_model_default_json.isEmpty()) {
+		color_model_default_json.clear();
+		ptz_info("a default LUT replaces the camera's default Camera colour fix");
+	}
 
 	/* Re-apply so a changed or cleared default, or a newly named filter,
 	 * takes effect now rather than at the next recall. With nothing
@@ -251,11 +303,39 @@ void PTZDevice::updateLutConfig(const QString &filter_name, const QString &defau
 		applyPresetLut(last_recalled_preset);
 }
 
+/* Camera colour: puts the colour fix for this shot (ColorSession::
+ * modelJsonForShot) on the "Camera colour" filter, adding the filter when a
+ * fix exists but the filter does not (scene collection switched, source
+ * recreated), or identity when there is none. Returns true when a model
+ * applies */
+static bool apply_color_model(PTZDevice *ptz, int preset_id)
+{
+	OBSSourceAutoRelease source = obs_get_source_by_name(QT_TO_UTF8(ptz->objectName()));
+	if (!source)
+		return false;
+	QString json = ColorSession::modelJsonForShot(ptz, preset_id);
+	OBSSourceAutoRelease filter = json.isEmpty() ? ptz_color_filter_find(source)
+						     : ptz_color_filter_ensure_first(source);
+	if (!filter)
+		return false;
+	ptz_color_filter_set_model(filter, json.toStdString());
+	return !json.isEmpty();
+}
+
+/* The one place that decides a shot's colour fix: its Camera colour model
+ * when one applies (ColorSession::modelJsonForShot: the shot's own, else
+ * its picked .cube, else the camera's default model), otherwise its .cube
+ * or the default .cube in the Apply LUT filter. When a model applies, a LUT
+ * this plugin put in the Apply LUT filter is cleared so two corrections are
+ * never stacked (one picked by hand in that filter is left alone) */
 void PTZDevice::applyPresetLut(int preset_id, const QString &old_preset_lut)
 {
-	QString path = preset_id >= 0 ? presetLut(preset_id) : QString();
-	if (path.isEmpty())
-		path = lut_default_path;
+	QString path;
+	if (!apply_color_model(this, preset_id)) {
+		path = preset_id >= 0 ? presetLut(preset_id) : QString();
+		if (path.isEmpty())
+			path = lut_default_path;
+	}
 	OBSSourceAutoRelease filter = findLutFilter();
 	if (!filter) {
 		if (!path.isEmpty())

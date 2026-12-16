@@ -124,6 +124,16 @@ target_sources(
     src/protocol-helpers.hpp
     src/circularlistview.hpp
     src/touch-control.hpp
+    src/color/color-math.cpp
+    src/color/color-math.hpp
+    src/color/color-filter.cpp
+    src/color/color-filter.hpp
+    src/color/color-session.cpp
+    src/color/color-session.hpp
+    src/color/color-dock.cpp
+    src/color/color-dock.hpp
+    src/color/chart-view.cpp
+    src/color/chart-view.hpp
 )
 
 option(ENABLE_USB_CAM "Enable USB camera support" ON)
@@ -180,6 +190,16 @@ if(ENABLE_JOYSTICK)
   add_subdirectory("${CMAKE_SOURCE_DIR}/shared/qjoysticks" "${CMAKE_BINARY_DIR}/shared/qjoysticks")
   target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE qjoysticks)
   add_compile_definitions(ENABLE_JOYSTICK SDL_SUPPORTED)
+endif()
+
+# Stand-alone tests for the colour maths (no OBS, no Qt). Off by default so
+# CI and packaging are unaffected: cmake -DENABLE_TESTS=ON, then ctest
+option(ENABLE_TESTS "Build the colour maths tests" OFF)
+if(ENABLE_TESTS)
+  enable_testing()
+  add_executable(ptz-color-tests tests/color/test_color_math.cpp src/color/color-math.cpp src/color/color-math.hpp)
+  target_include_directories(ptz-color-tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+  add_test(NAME ptz-color-tests COMMAND ptz-color-tests ${CMAKE_SOURCE_DIR}/tests/color/golden)
 endif()
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})

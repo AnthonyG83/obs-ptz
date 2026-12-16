@@ -60,7 +60,6 @@ private:
 	int notice_preset = -1;
 	void showNotice(const QString &html);
 	void runDriftCheck(bool quiet_when_clean);
-	PTZDevice *currentDevice();
 	void openCalibrate(PTZDevice *ptz, int preset_id);
 
 	// Current status
@@ -213,6 +212,9 @@ public:
 	bool liveMoveLockActive() { return live_move_lock_enabled && obs_frontend_preview_program_mode_active(); };
 	bool speedRampEnabled() { return speed_ramp_enabled; };
 	static PTZControls *getInstance() { return instance; };
+	/* The camera selected in the camera list, or nullptr. The Camera
+	 * colour dock follows it through currentDeviceChanged() */
+	PTZDevice *currentDevice();
 
 	bool operatorMode() { return operator_mode; };
 
@@ -227,6 +229,8 @@ signals:
 	void autoselectEnabledChanged(bool enabled);
 	void liveMoveLockEnabledChanged(bool enabled);
 	void speedRampEnabledChanged(bool enabled);
+	/* The selected camera changed (nullptr: none selected) */
+	void currentDeviceChanged(PTZDevice *ptz);
 };
 
 class PTZDeviceListDelegate : public QStyledItemDelegate {

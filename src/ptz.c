@@ -21,6 +21,7 @@ bool obs_module_load()
 	blog(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
 	ptz_load_devices();
 	ptz_load_action_source();
+	ptz_load_color();
 	ptz_load_controls();
 	ptz_load_settings();
 	return true;
@@ -36,6 +37,8 @@ void obs_module_unload()
 {
 	/* Refuse websocket requests before the devices go away */
 	ptz_websocket_unregister();
+	/* No calibration job may run plugin code once the module is gone */
+	ptz_unload_color();
 	ptz_unload_devices();
 	blog(LOG_INFO, "plugin unloaded");
 }

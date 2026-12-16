@@ -81,6 +81,10 @@ protected:
 	QString lut_default_path;
 	bool lut_config_loaded = false;
 	QString calibrate_url;
+	/* Camera colour: the model for shots without their own, and the chart
+	 * corners for "All shots" (see src/color/color-session.hpp) */
+	QString color_model_default_json;
+	QString color_chart_quad_json;
 	bool autosave_enabled = false;
 	int autosave_delay_ms = 3000;
 	int last_recalled_preset = -1;
@@ -282,8 +286,21 @@ public:
 	QString lutDefaultPath() const { return lut_default_path; }
 	void setLutDefaultPath(const QString &path);
 	QString calibrateUrl() const { return calibrate_url; }
+	QString colorModelDefaultJson() const { return color_model_default_json; }
+	void setColorModelDefaultJson(const QString &json) { color_model_default_json = json; }
+	QString colorChartQuadJson() const { return color_chart_quad_json; }
+	void setColorChartQuadJson(const QString &json) { color_chart_quad_json = json; }
 	bool autosaveEnabled() const { return autosave_enabled; }
 	obs_source_t *findLutFilter() const; /* caller releases */
+	/* Puts the current shot's colour fix on the camera again (Camera
+	 * colour model or Apply LUT, never both); call after changing a saved
+	 * fix */
+	void reapplyColour() { applyPresetLut(last_recalled_preset); }
+	/* Enabled stock Apply LUT filters on this camera holding a LUT picked
+	 * by hand (not one this plugin loads per shot or as the default). Such
+	 * a LUT applies to every shot and would stack on a Camera colour fix.
+	 * With disable, they are turned off. Returns their names */
+	QStringList handPickedLutFilters(bool disable);
 
 	/* Raw camera position, used to undo an autosave. Drivers that can
 	 * read their position back override these */

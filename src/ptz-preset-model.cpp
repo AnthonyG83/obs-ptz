@@ -170,9 +170,10 @@ int PTZPresetListModel::newPreset()
 
 QVariant PTZPresetListModel::presetProperty(size_t id, QString key)
 {
-	/* Safe to derefernce unconditionally here. Both levels will return
-	 * default empty values without segfaulting */
-	return m_presets[id][key];
+	/* Const lookups: operator[] on the QMap would create an empty entry
+	 * for an id that does not exist (a deleted preset), and newPreset() /
+	 * insertRows() would then skip that id for good */
+	return m_presets.value(id).value(key);
 }
 
 bool PTZPresetListModel::updatePreset(size_t id, const QVariantMap &map)

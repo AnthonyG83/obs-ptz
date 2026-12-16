@@ -8,6 +8,7 @@
 !/data
 !/scripts
 !/src
+!/tests
 !/shared
 !.clang-format
 !.gersemirc
