@@ -20,7 +20,14 @@ function(_check_dependencies_windows)
   set(sdl_destination "SDL2-VERSION")
   set(obs-studio_filename "VERSION.zip")
   set(obs-studio_destination "obs-studio-VERSION")
-  set(dependencies_list prebuilt qt6 qtserialport sdl obs-studio)
+  set(
+    dependencies_list
+    prebuilt
+    qt6
+    qtserialport
+    sdl
+    obs-studio
+  )
 
   _check_dependencies()
 endfunction()

@@ -6,7 +6,8 @@
 
 if(APPLE OR WIN32)
   add_library(
-    qtserialport STATIC
+    qtserialport
+    STATIC
     src/qserialport.h
     src/qserialport.cpp
     src/qserialport_p.h
@@ -19,18 +20,21 @@ if(APPLE OR WIN32)
 
   target_include_directories(qtserialport PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
-  set_target_properties(qtserialport PROPERTIES CXX_STANDARD 17 POSITION_INDEPENDENT_CODE ON AUTOMOC ON
-                                                 COMPILE_WARNING_AS_ERROR OFF)
+  set_target_properties(
+    qtserialport
+    PROPERTIES CXX_STANDARD 17 POSITION_INDEPENDENT_CODE ON AUTOMOC ON COMPILE_WARNING_AS_ERROR OFF
+  )
 
   target_link_libraries(qtserialport PUBLIC Qt6::Core)
 
   if(APPLE)
     target_sources(
-      qtserialport PRIVATE
-      src/qserialport_unix.cpp
-      src/qserialportinfo_osx.cpp
-      src/qtserialport_unix_compat_p.h
-      src/qtserialport_mac_compat_p.h
+      qtserialport
+      PRIVATE
+        src/qserialport_unix.cpp
+        src/qserialportinfo_osx.cpp
+        src/qtserialport_unix_compat_p.h
+        src/qtserialport_mac_compat_p.h
     )
 
     # Vendored upstream code (see README.md) - e.g. qserialport_unix.cpp's
@@ -46,12 +50,13 @@ if(APPLE OR WIN32)
     target_link_libraries(qtserialport PRIVATE ${IOKIT_FRAMEWORK} ${COREFOUNDATION_FRAMEWORK})
   elseif(WIN32)
     target_sources(
-      qtserialport PRIVATE
-      src/qserialport_win.cpp
-      src/qserialportinfo_win.cpp
-      src/qwinoverlappedionotifier_p.h
-      src/qwinoverlappedionotifier.cpp
-      src/qtserialport_win_compat_p.h
+      qtserialport
+      PRIVATE
+        src/qserialport_win.cpp
+        src/qserialportinfo_win.cpp
+        src/qwinoverlappedionotifier_p.h
+        src/qwinoverlappedionotifier.cpp
+        src/qtserialport_win_compat_p.h
     )
 
     # Same as upstream's own qt_internal_extend_target(SerialPort CONDITION
