@@ -18,6 +18,19 @@
  *   ShowResult --adjustCorners()--> PlaceCorners (the corners that were read)
  *   any --cancel()--> Idle
  *
+ * Camera suggestions (Phase 3, see the block before startSuggestions()):
+ *   ShowResult --startSuggestions()--> Suggesting (lease taken, picture read first)
+ *   Suggesting --applySuggestion(i)--> Applying --confirmed+800 ms--> Remeasuring
+ *              --frame read--> Suggesting (lastOutcome() set)
+ *   Applying --not confirmed--> (value put back) Suggesting (card now instruction-only)
+ *   Suggesting --skipSuggestion(i)--> Suggesting
+ *   Suggesting --remeasure()--> Remeasuring --> Suggesting
+ *   Suggesting --undoLast()/undoAll()--> Applying --> Remeasuring --> Suggesting
+ *   Suggesting --continueToColour()--> Reading (FitMode::Colour) --> ShowResult
+ *   Suggesting --endSuggestions()--> ShowResult (lease given back)
+ *   (startSuggestions() reads the camera in Applying, readingCameraSettings()
+ *   true; undoAll() runs in Applying, undoingAll() true)
+ *
  * Methods called in a state where they make no sense are ignored (return
  * false). All methods and signals are on the UI thread. Heavy work
  * (readRegion = 8 fits, fit, evaluate, cameraAdvice, bakeLut/cubeText) runs
@@ -82,16 +95,28 @@
 #pragma once
 
 #include <QElapsedTimer>
+#include <QList>
+#include <QPair>
+#include <functional>
 #include <QObject>
 #include <QImage>
 #include <QPointer>
 #include <QString>
+#include <QMetaObject>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <set>
+#include <vector>
+#include <QMap>
+#include <QSet>
+#include <QStringList>
+#include "camera-advisor.hpp"
 #include "chart-detect.hpp"
 #include "color-math.hpp"
 
+class CalibLease;
 class PTZDevice;
 class QThreadPool;
 class QTimer;
@@ -101,7 +126,20 @@ class ColorSession : public QObject {
 	Q_OBJECT
 
 public:
-	enum class State { Idle, Detecting, Capturing, PlaceCorners, Reading, ShowResult, Saving, Verifying };
+	enum class State {
+		Idle,
+		Detecting,
+		Capturing,
+		PlaceCorners,
+		Reading,
+		ShowResult,
+		Saving,
+		Verifying,
+		/* Phase 3: camera suggestions */
+		Suggesting, /* a card (or none left) is shown; waiting for the operator */
+		Applying,   /* sending a change / undo and waiting for the camera to confirm */
+		Remeasuring /* waiting ~800 ms, then a fresh frame is read and advised */
+	};
 	Q_ENUM(State)
 
 	/* What the live search would like the operator to change (Detecting) */
@@ -126,7 +164,8 @@ public:
 
 	/* ------------------------------------------------ state and target */
 	State state() const { return m_state; }
-	bool isBusy() const;       /* Capturing, Reading, Saving or Verifying (not Detecting) */
+	bool isBusy() const;       /* Capturing, Reading, Saving, Verifying, Applying or Remeasuring
+				(not Detecting, not Suggesting) */
 	PTZDevice *device() const; /* defined out of line: PTZDevice is incomplete here */
 	int presetId() const { return m_presetId; }
 	QString cameraName() const;
@@ -159,10 +198,14 @@ public:
 	bool chartKnown() const { return m_chartKnown; }
 	/* Default ptzcolor::FitMode::Full */
 	void setMode(ptzcolor::FitMode mode);
-	/* Optional: the camera's white balance in Kelvin, for advice wording
-	 * (Phase 3 reads it from picture metadata) */
+	/* Optional: the camera's white balance in Kelvin, for advice wording.
+	 * read(), startSuggestions() and every re-measure set it themselves from
+	 * the camera's color_temp metadata when the camera reports its white
+	 * balance mode (nullopt when that mode is not colour temperature); a
+	 * value set here is kept only for cameras that report no white balance */
 	void setCurrentKelvin(std::optional<double> kelvin);
-	/* Samples (readRegion), fits, evaluates, advises. -> Reading -> ShowResult */
+	/* Samples (readRegion), fits, evaluates, advises (with the camera's
+	 * Kelvin and the OBS output frame rate). -> Reading -> ShowResult */
 	bool read();
 	/* Saves the model for the shot picked in start() (not allowed for
 	 * AllShots: use saveAsDefault). -> Saving -> ShowResult */
@@ -259,6 +302,187 @@ public:
 	static QThreadPool *workerPool();
 	static void waitForWorkers();
 
+	/* ------------------------------------------------ camera suggestions (Phase 3)
+	 *
+	 * Suggest, the operator confirms, then re-measure. Nothing is sent to
+	 * the camera unless the operator pressed Apply / Undo / Undo all.
+	 *
+	 * startSuggestions(): ShowResult only (needs hasResult()). Takes the
+	 * CalibLease (false + error "PTZ.Colour.Error.CameraBusy" when another
+	 * session holds it), calls PTZDevice::refreshPicture() and waits for the
+	 * next pictureRefreshed epoch (max ~3 s), then sets the Kelvin from
+	 * color_temp metadata when wb_mode is in its colour-temperature role,
+	 * re-advises (cameraAdvice with Kelvin and the OBS output fps) and builds
+	 * suggestions() -> Suggesting. The lease is kept until cancel(), start(),
+	 * endSuggestions(), leaveCameraSteps(), continueToColour() finishing,
+	 * giveCameraBack(), about 5 minutes without anything happening, the
+	 * device going away or ~ColorSession. The snapshot for Undo all is the
+	 * lease's (taken after the refresh; controls the camera did not answer
+	 * are left out of it and of the cards).
+	 *
+	 * Measuring lease: while the card is being found, captured, read or
+	 * verified (Detecting, Capturing, Reading, Verifying) the session also
+	 * holds a lease, so scene moves and autosave can't move the camera off
+	 * the card mid-reading. It is given back in Idle, PlaceCorners,
+	 * ShowResult and Saving (outside the camera steps).
+	 *
+	 * Whenever the lease is given back with camera changes kept, the changed
+	 * settings (confirmed values that differ from the snapshot, with their
+	 * modes) are written into the picture the camera is expected to have:
+	 * the shot's remembered picture when it remembers one, else the hall
+	 * profile when there is one. So a later recall or the stream-start
+	 * check does not put the old settings back under the colour fix.
+	 *
+	 * suggestions(): ranked cards (ptzcolor::suggestCameraChanges), rebuilt
+	 * after every re-measure, skip and failed Apply. The UI shows [0] only;
+	 * empty = nothing left to change (then offer continueToColour()).
+	 *
+	 * applySuggestion(i, on_air_confirmed): Suggesting, card applicable.
+	 * While cameraIsLive() it does nothing and returns false unless
+	 * on_air_confirmed (the dock asks "PTZ.Colour.Suggest.OnAirConfirm"
+	 * first). -> Applying: for each ControlChange in order, re-checks it is
+	 * allowed by the control's declared values and an advisor key, marks the
+	 * key touched on the lease, sends it with
+	 * PTZDevice::setPictureValueConfirmed (onePushFirst cards: one-push
+	 * mode, triggerWhiteBalanceOnePush, ~2 s, refresh, manual mode keeping
+	 * the read gains). All confirmed -> wait ~800 ms -> Remeasuring.
+	 * One not confirmed (or read back different) -> the values this Apply
+	 * already changed are put back (confirmed too, best effort), the key is
+	 * marked not adjustable on the lease, applyFailed(control label) is
+	 * emitted, and suggestions are rebuilt (that card comes back
+	 * instruction-only) -> Suggesting.
+	 *
+	 * Remeasuring: fresh pre-correction frames from the filter; the chart is
+	 * found again with ptzcolor::detectChart hinted with quad() (corners
+	 * placed by hand: readRegion(quad()), refused when its score is much
+	 * worse than the starting reading's); read/advice on workerPool(). Frames
+	 * are taken about 300 ms apart until two in a row agree (the picture
+	 * stopped changing), for at most about 4 s. Not found ->
+	 * error("PTZ.Colour.Error.ChartLost"), still changing ->
+	 * error("PTZ.Colour.Suggest.StillChanging"), and back to Suggesting
+	 * with the old cards. Found -> reading()/advice()/evaluation() replaced,
+	 * lastOutcome() = ptzcolor::judgeOutcome(applied card, facts before,
+	 * facts now) when it followed an Apply, suggestions rebuilt,
+	 * outcomeReady() -> Suggesting.
+	 *
+	 * skipSuggestion(i): leaves that card's id out until the session ends.
+	 * remeasure(): after doing an instruction card by hand ("Done, check
+	 *   again"); the card shown is judged like an applied one
+	 *   (lastOutcomeByHand() true, nothing to undo).
+	 * undoLast(on_air_confirmed): puts back the values of the most recent
+	 *   successful Apply (confirmed) -> Remeasuring. That card is left out
+	 *   until another change is applied or Undo all is used, so the same
+	 *   card does not come straight back.
+	 * undoAll(on_air_confirmed): CalibLease::restoreSnapshot() ->
+	 *   undoAllFinished(ok, labels of failed controls) -> Remeasuring.
+	 * continueToColour(): Suggesting; uses the newest re-measured reading
+	 *   and fits FitMode::Colour on it when the camera is in range
+	 *   (cameraSettled or cameraIsClose), else FitMode::Full (camera issues
+	 *   were skipped or left: the touch-up fixes brightness too)
+	 *   -> Reading -> ShowResult. Gives the lease back.
+	 *   Allowed whether or not suggestions() is empty.
+	 * endSuggestions(): Suggesting -> ShowResult, lease given back, camera
+	 *   keeps its current settings.
+	 * Whenever the lease is lost (device deleted, unload) in a Phase 3
+	 * state: work is dropped and the state goes to Idle with
+	 * error("PTZ.Colour.Error.CameraGone"). */
+	bool startSuggestions();
+	const std::vector<ptzcolor::Suggestion> &suggestions() const { return m_suggestions; }
+	bool applySuggestion(int index, bool on_air_confirmed = false);
+	bool skipSuggestion(int index);
+	bool remeasure();
+	bool undoLast(bool on_air_confirmed = false);
+	bool undoAll(bool on_air_confirmed = false);
+	bool continueToColour();
+	bool endSuggestions();
+	/* Ends the camera steps from any of their states (the dock's close,
+	 * Start over, another calibration). Keep: the camera keeps its changes;
+	 * a change or Undo all being sent is finished first, then the steps end.
+	 * PutBack: the lease restores the snapshot on its own (it outlives the
+	 * steps and is given back when the restore finishes; a failure is
+	 * reported with error()) and the steps end now. Either way the state
+	 * ends Idle (reading out of date) or ShowResult. No-op outside the
+	 * camera steps */
+	enum class CameraLeave { Keep, PutBack };
+	void leaveCameraSteps(CameraLeave how);
+	/* The camera steps changed the camera (canRestore) or a change is being
+	 * sent: leaving should ask whether to put it back */
+	bool cameraChangesMade() const;
+	/* Gives the camera back now, keeping any changes (leaveCameraSteps Keep
+	 * in the camera steps, else the measuring lease is dropped until the
+	 * next step), and reports error(locale_key) if anything was held. Used
+	 * after a long time without anything happening, and by the dock when
+	 * streaming or recording starts while nobody can see it */
+	void giveCameraBack(const char *locale_key);
+	/* The dock's Cancel on the busy page during the camera steps:
+	 * Remeasuring -> Suggesting (cards unchanged, nothing judged);
+	 * Applying while reading the camera's settings -> ShowResult (lease
+	 * given back). While a change or Undo all is being sent it does nothing
+	 * and returns false (it can't be stopped halfway; the dock hides Cancel).
+	 * Any other state: cancel() */
+	bool cancelStep();
+
+	/* The result of the last re-measure after an Apply or a by-hand change
+	 * ("Done, check again" on an instruction card); nullopt after a skip,
+	 * an undo, or before any of those */
+	std::optional<ptzcolor::OutcomeDetail> lastOutcome() const { return m_lastOutcome; }
+	/* The card that lastOutcome() judges */
+	std::optional<ptzcolor::Suggestion> lastApplied() const;
+	/* lastOutcome() judges a change made by hand: there is nothing to undo */
+	bool lastOutcomeByHand() const { return m_outcomeByHand; }
+	bool canUndoLast() const; /* Suggesting and an Apply is on the undo stack */
+	bool canUndoAll() const;  /* Suggesting and the lease canRestore() */
+	/* A camera change now could be seen: Apply/Undo need on_air_confirmed.
+	 * True while the camera is in the program scene (cameraIsLive()) and,
+	 * per the product rule "while streaming/recording", whenever OBS is
+	 * streaming or recording (the operator may cut to this camera) */
+	bool changesNeedOnAirConfirmation() const;
+	/* The camera can take Apply at all (PTZDevice::supportsPictureApply) */
+	bool cameraCanApply() const;
+	/* The camera is in range (ptzcolor::cameraSettled on advice().facts, or
+	 * cameraIsClose()) or no card is left */
+	bool suggestionsSettled() const;
+	/* The lease is held by this session */
+	bool holdsLease() const;
+	/* Control keys found not adjustable during this calibration */
+	QSet<QString> notAdjustable() const;
+	/* Additions for the views (Phase 3 dock) */
+	/* Applying: startSuggestions() is reading the camera's settings (no
+	 * change is being sent; cancel() is safe) */
+	bool readingCameraSettings() const { return m_busy == Busy::ReadingCamera; }
+	/* Applying: undoAll() is putting the snapshot back */
+	bool undoingAll() const { return m_busy == Busy::UndoingAll; }
+	/* The last re-measure could not find the card, or the picture kept
+	 * changing (offer remeasure()); the locale key says which */
+	bool lastRemeasureFailed() const { return m_remeasureFailed; }
+	const char *lastRemeasureFailKey() const { return m_remeasureFailKey; }
+	/* The camera was changed after the newest reading (a re-measure failed
+	 * after Apply/Undo): suggestions() and advice() are out of date, so
+	 * applySuggestion() and continueToColour() refuse until remeasure()
+	 * succeeds */
+	bool readingOutOfDate() const { return m_readingStale; }
+	/* "Step n of m": things (card ids, information-only cards left out)
+	 * dealt with since startSuggestions() and not back in suggestions(),
+	 * plus the ones still in suggestions(). A step-wise card (exposure,
+	 * capped at about a stop per Apply) keeps its number while it comes
+	 * back. first = n, second = m */
+	std::pair<int, int> stepPosition() const;
+
+	/* The advisor's view of a camera: every picture control that is an
+	 * advisor key or "flicker", confirmed values only
+	 * (PTZDevice::confirmedPictureValue), numbers/roles/unit from the
+	 * control metadata, active from ptz_picture_control_active on the
+	 * confirmed values, adjustable = readable && !not_adjustable.contains,
+	 * canApply = supportsPictureApply(), fps from obs_get_video_info,
+	 * mainsHz from the flicker control's number (0 when off/unknown) */
+	static ptzcolor::CameraState cameraState(PTZDevice *ptz, const QSet<QString> &not_adjustable = {});
+	/* Card sentence: obs_module_text(textKey) with %1.. = textArgs */
+	static QString suggestionText(const ptzcolor::Suggestion &s);
+	/* Step-by-step lines for doing the card by hand: instructionKey's
+	 * sentence, then one "PTZ.Colour.Suggest.Do.Change" line per change
+	 * (control label from the device, else the key) */
+	static QStringList suggestionInstructions(const ptzcolor::Suggestion &s, PTZDevice *ptz);
+
 signals:
 	void stateChanged(ColorSession::State state);
 	void started();
@@ -267,6 +491,12 @@ signals:
 	void resultReady();
 	void saved(bool for_shot);
 	void verified();
+	/* Phase 3 */
+	void suggestionsChanged();                /* suggestions() rebuilt */
+	void outcomeReady();                      /* lastOutcome() set after a re-measure */
+	void applyFailed(const QString &control); /* translated control label; value was put back */
+	void undoAllFinished(bool ok, const QStringList &failed_controls);
+	void leaseChanged(bool held);
 	/* The live search has a new frame and/or result (detect* accessors) */
 	void detectionUpdated();
 	/* Plain-language, already translated (obs_module_text "PTZ.Colour.Error.*").
@@ -292,10 +522,13 @@ private:
 	static ptzcolor::Quad toFraction(const ptzcolor::Quad &q, int w, int h);
 	static ptzcolor::Quad fromFraction(const ptzcolor::Quad &q, int w, int h);
 
-	/* Lets worker threads post results back only while this object lives */
+	/* Lets worker threads post results back only while this object lives
+	 * (defined below the class: color-session-suggest.cpp uses it too) */
 	struct Life;
 	std::shared_ptr<Life> m_life;
 	template<class F> static void postBack(const std::shared_ptr<Life> &life, F &&fn);
+	/* QImage (deep copy) of a captured frame; null when unusable */
+	static QImage imageFromFrame(const CapturedFrame &frame);
 	/* The last stable state, returned to after an error */
 	State m_stable = State::Idle;
 	/* Saved corners (fractions of the frame), applied to the first frame */
@@ -351,4 +584,115 @@ private:
 	QElapsedTimer m_detectSettleClock;
 	qint64 m_detectSettleMs = 0;
 	bool m_detectAskedSettled = true; /* the frame in flight was asked for after settling */
+
+	/* Camera suggestions (Phase 3, color-session-suggest.cpp) */
+	std::unique_ptr<CalibLease> m_lease;
+	std::vector<ptzcolor::Suggestion> m_suggestions;
+	std::set<std::string> m_skipped;
+	struct AppliedStep {
+		ptzcolor::Suggestion card;
+		ptzcolor::Facts before;      /* facts the card was made from */
+		QMap<QString, int> previous; /* key -> confirmed value before Apply */
+	};
+	std::vector<AppliedStep> m_applied; /* undo stack, newest last */
+	std::optional<ptzcolor::OutcomeDetail> m_lastOutcome;
+	/* The coming re-measure judges this card (after an Apply, or a change
+	 * made by hand); the judged card and whether it was by hand */
+	std::optional<AppliedStep> m_judging;
+	bool m_judgingByHand = false;
+	std::optional<ptzcolor::Suggestion> m_lastJudged;
+	bool m_outcomeByHand = false;
+	/* Card ids undone: left out until another change is applied or Undo all */
+	std::set<std::string> m_undone;
+	/* Card ids applied, skipped or checked by hand ("Step n of m") */
+	std::set<std::string> m_doneIds;
+	enum class Busy { None, ReadingCamera, Changing, UndoingAll };
+	Busy m_busy = Busy::None;
+	bool m_remeasureFailed = false;
+	const char *m_remeasureFailKey = "PTZ.Colour.Error.ChartLost";
+	/* A re-measure is accepted only when two frames in a row agree (the
+	 * picture stopped changing): the previous frame's facts, and how long
+	 * this re-measure has been trying */
+	std::optional<ptzcolor::Facts> m_remeasurePrev;
+	QElapsedTimer m_remeasureClock;
+	/* Score of the reading the camera steps started from, for corners
+	 * placed by hand (lower is better) */
+	double m_startScore = 0.0;
+	/* leaveCameraSteps(Keep) while a change is being sent */
+	bool m_leavePending = false;
+	/* Gives the camera back after a long time without anything happening */
+	QTimer *m_idleTimer = nullptr;
+	bool m_readFromDetector = false;       /* the reading came from the detector, not hand-placed corners */
+	bool m_readingStale = false;           /* see readingOutOfDate() */
+	std::optional<AppliedStep> m_inFlight; /* the Apply being sent */
+	QMetaObject::Connection m_leaseLostConnection;
+	void rebuildSuggestions();
+	void releaseLease();
+	/* Drops every Phase 3 value (lease included) */
+	void resetSuggestions();
+	/* The camera's white balance in Kelvin from color_temp metadata, when
+	 * white balance is in its colour-temperature mode */
+	static std::optional<double> kelvinFromCamera(PTZDevice *ptz);
+	static std::optional<double> outputFps();
+	QString controlLabel(const QString &key) const;
+	bool isModeControl(const QString &key) const;
+	/* refreshPicture() and wait for the next epoch (or timeout_ms); `then`
+	 * runs on the UI thread only while gen is current */
+	void waitForPicture(quint64 gen, int timeout_ms, std::function<void()> then);
+	/* Sends ops one by one with PTZDevice::setPictureValueConfirmed, each
+	 * re-checked against the control's declared values; stops at the first
+	 * failure (done(false, key)) unless best_effort (then failures are
+	 * collected and done(failed.isEmpty(), first failed key)) */
+	using PictureOps = QList<QPair<QString, int>>;
+	void runOps(quint64 gen, std::shared_ptr<PictureOps> ops, int index, bool best_effort,
+		    std::shared_ptr<QStringList> failed, std::function<void(bool, const QString &)> done);
+	void finishStartSuggestions(quint64 gen);
+	void applyChanges(quint64 gen, const ptzcolor::Suggestion &card);
+	void onApplyDone(quint64 gen, bool ok, const QString &failed_key);
+	/* Puts back values for keys in `previous` that differ (every key when
+	 * force: the cache can't be trusted after a change was not confirmed),
+	 * values before modes; best effort */
+	PictureOps restoreOps(const QMap<QString, int> &previous, bool force = false) const;
+	/* -> Remeasuring; after delay_ms a fresh frame is read (refresh_first:
+	 * the camera's picture settings are read again before that) */
+	void beginRemeasure(quint64 gen, int delay_ms, bool refresh_first = false);
+	void onRemeasureFrame(quint64 gen, std::shared_ptr<CapturedFrame> frame);
+	void remeasureFailed(const char *locale_key);
+	void onLeaseLost();
+	/* Applying (one-push card): one-push mode, trigger, wait, read gains */
+	void runOnePush(quint64 gen, const ptzcolor::Suggestion &card);
+	/* Takes the lease after the picture was read (startSuggestions), or the
+	 * measuring lease (updateMeasureLease) */
+	bool takeLease();
+	/* setState hook: takes / gives back the measuring lease */
+	void updateMeasureLease(State s);
+	/* The state is one of the camera steps */
+	bool inCameraSteps() const;
+	/* Ends the camera steps now (Idle when the reading is out of date,
+	 * else ShowResult); the lease is given back */
+	void endCameraSteps(bool reading_out_of_date);
+	void finishPendingLeave();
+	/* Hands the lease to a restore that outlives the session's hold */
+	void putBackDetached();
+	/* Writes kept camera changes into the expected picture (see above) */
+	void rememberCameraPicture();
+	void restartIdle();
+	void onIdleTimeout();
+	/* Remeasuring: asks the filter for the next frame */
+	void requestRemeasureFrame(quint64 gen);
 };
+
+struct ColorSession::Life {
+	std::mutex mutex;
+	ColorSession *self = nullptr;
+};
+
+/* Posts `fn` to the session's thread while it is alive. Called from worker
+ * threads; the lock makes the liveness check and the post atomic with
+ * respect to the destructor. Qt drops events posted to a deleted object */
+template<class F> void ColorSession::postBack(const std::shared_ptr<Life> &life, F &&fn)
+{
+	std::lock_guard<std::mutex> lock(life->mutex);
+	if (life->self)
+		QMetaObject::invokeMethod(life->self, std::forward<F>(fn), Qt::QueuedConnection);
+}

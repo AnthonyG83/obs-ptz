@@ -206,6 +206,11 @@ QList<PTZPictureControl> PTZVisca::pictureControls() const
 		     {0x0a, t("PTZ.Picture.ShutterPriority")},
 		     {0x0b, t("PTZ.Picture.IrisPriority")},
 		     {0x0d, t("PTZ.Picture.Bright")}};
+	c.roles = {{0x00, PTZPictureRole::Auto},
+		   {0x03, PTZPictureRole::Manual},
+		   {0x0a, PTZPictureRole::ShutterPriority},
+		   {0x0b, PTZPictureRole::IrisPriority},
+		   {0x0d, PTZPictureRole::Bright}};
 	controls << c;
 
 	c = {};
@@ -215,6 +220,20 @@ QList<PTZPictureControl> PTZVisca::pictureControls() const
 	c.options = numbered({"1/30", "1/60", "1/90", "1/100", "1/125", "1/180", "1/250", "1/350", "1/500", "1/725",
 			      "1/1000", "1/1500", "1/2000", "1/3000", "1/4000", "1/6000", "1/10000"},
 			     1);
+	/* Seconds per code, from the G2/V60 menu list above. Not checked on
+	 * other models. Apply only confirms that the camera took the same RAW
+	 * code back, not that the code means this shutter speed there: on a
+	 * camera with another table the label (and the "about a stop" size of
+	 * a step) can be wrong. The re-measure after each Apply still judges the
+	 * real picture. The tables must be checked per model (design doc,
+	 * Risks 1) */
+	c.unit = PTZPictureUnit::ShutterSeconds;
+	{
+		const int den[] = {30,  60,   90,   100,  125,  180,  250,  350,  500,
+				   725, 1000, 1500, 2000, 3000, 4000, 6000, 10000};
+		for (int i = 0; i < 17; i++)
+			c.numbers[i + 1] = 1.0 / den[i];
+	}
 	c.dependsOn = "ae_mode";
 	c.dependsValues = {0x03, 0x0a};
 	controls << c;
@@ -225,6 +244,15 @@ QList<PTZPictureControl> PTZVisca::pictureControls() const
 	c.group = exposure;
 	c.options = numbered({t("PTZ.Picture.Closed"), "F11", "F9.6", "F8", "F6.8", "F5.6", "F4.8", "F4", "F3.4",
 			      "F2.8", "F2.4", "F2", "F1.8"});
+	c.unit = PTZPictureUnit::FNumber;
+	{
+		/* Code 0 (closed) has no f-number. G2/V60 menu values; the
+		 * in-between stops (F9.6, F6.8, F4.8, F3.4, F2.4) are as the
+		 * menu prints them and not measured */
+		const double fnum[] = {11, 9.6, 8, 6.8, 5.6, 4.8, 4, 3.4, 2.8, 2.4, 2, 1.8};
+		for (int i = 0; i < 12; i++)
+			c.numbers[i + 1] = fnum[i];
+	}
 	c.dependsOn = "ae_mode";
 	c.dependsValues = {0x03, 0x0b};
 	controls << c;
@@ -235,6 +263,9 @@ QList<PTZPictureControl> PTZVisca::pictureControls() const
 	c.group = exposure;
 	c.min = 0;
 	c.max = 7;
+	/* No dB numbers: the G2/V60 documents give the 0..7 codes but not
+	 * their dB (unverified, possibly ~3-6 dB per code), so the advisor
+	 * moves gain one code per suggestion and re-measures */
 	c.dependsOn = "ae_mode";
 	c.dependsValues = {0x03};
 	controls << c;
@@ -288,6 +319,8 @@ QList<PTZPictureControl> PTZVisca::pictureControls() const
 	c.label = t("PTZ.Picture.AntiFlicker");
 	c.group = exposure;
 	c.options = {{0, t("PTZ.Picture.Off")}, {1, "50 Hz"}, {2, "60 Hz"}};
+	c.unit = PTZPictureUnit::Hertz;
+	c.numbers = {{1, 50.0}, {2, 60.0}};
 	controls << c;
 
 	c = {};
@@ -297,6 +330,8 @@ QList<PTZPictureControl> PTZVisca::pictureControls() const
 	c.options = {{0x00, t("PTZ.Picture.Auto")},    {0x01, t("PTZ.Picture.Indoor")},
 		     {0x02, t("PTZ.Picture.Outdoor")}, {0x03, t("PTZ.Picture.OnePush")},
 		     {0x05, t("PTZ.Picture.Manual")},  {0x20, t("PTZ.Picture.ColorTemp")}};
+	c.roles = {{0x00, PTZPictureRole::Auto},    {0x01, PTZPictureRole::Indoor}, {0x02, PTZPictureRole::Outdoor},
+		   {0x03, PTZPictureRole::OnePush}, {0x05, PTZPictureRole::Manual}, {0x20, PTZPictureRole::ColourTemp}};
 	controls << c;
 
 	c = {};
@@ -323,8 +358,12 @@ QList<PTZPictureControl> PTZVisca::pictureControls() const
 	c.key = "color_temp";
 	c.label = t("PTZ.Picture.ColorTemp");
 	c.group = color;
-	for (int i = 0; i <= 0x37; i++)
+	/* G2/V60: 2500..8000 K in 100 K steps (code 0x00..0x37) */
+	c.unit = PTZPictureUnit::Kelvin;
+	for (int i = 0; i <= 0x37; i++) {
 		c.options.append({i, QString("%1 K").arg(2500 + i * 100)});
+		c.numbers[i] = 2500.0 + i * 100;
+	}
 	c.dependsOn = "wb_mode";
 	c.dependsValues = {0x20};
 	controls << c;
@@ -333,8 +372,12 @@ QList<PTZPictureControl> PTZVisca::pictureControls() const
 	c.key = "saturation";
 	c.label = t("PTZ.Picture.Saturation");
 	c.group = color;
-	for (int i = 0; i <= 14; i++)
+	/* G2/V60: 60..200 % in 10 % steps (menu values, unverified) */
+	c.unit = PTZPictureUnit::Percent;
+	for (int i = 0; i <= 14; i++) {
 		c.options.append({i, QString("%1%").arg(60 + i * 10)});
+		c.numbers[i] = 60.0 + i * 10;
+	}
 	controls << c;
 
 	c = {};

@@ -11,6 +11,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDockWidget>
+#include <QEvent>
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QHideEvent>
@@ -21,6 +22,7 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QShowEvent>
+#include <QSignalBlocker>
 #include <QStackedWidget>
 #include <QTimer>
 #include <QToolButton>
@@ -228,6 +230,14 @@ ColorDock::ColorDock(QWidget *parent) : QFrame(parent)
 	connect(m_session, &ColorSession::verified, this, &ColorDock::onVerified);
 	connect(m_session, &ColorSession::error, this, &ColorDock::onError);
 	connect(m_session, &ColorSession::detectionUpdated, this, &ColorDock::onDetectionUpdated);
+	connect(m_session, &ColorSession::suggestionsChanged, this, &ColorDock::onSuggestionsChanged);
+	connect(m_session, &ColorSession::outcomeReady, this, &ColorDock::onOutcomeReady);
+	connect(m_session, &ColorSession::applyFailed, this, &ColorDock::onApplyFailed);
+	connect(m_session, &ColorSession::undoAllFinished, this, &ColorDock::onUndoAllFinished);
+	connect(m_session, &ColorSession::leaseChanged, this, [this](bool) {
+		if (m_session->state() == ColorSession::State::Suggesting)
+			populateSuggest();
+	});
 	connect(m_chartView, &ChartView::quadChanged, this, [this](const ptzcolor::Quad &q) {
 		if (m_session->state() == ColorSession::State::PlaceCorners)
 			m_session->setQuad(q);
@@ -287,6 +297,7 @@ void ColorDock::buildUi()
 	m_stack->addWidget(buildWorkingPage());
 	m_stack->addWidget(buildResultPage());
 	m_stack->addWidget(buildSavedPage());
+	m_stack->addWidget(buildSuggestPage());
 	layout->addWidget(m_stack, 1);
 }
 
@@ -428,10 +439,12 @@ QWidget *ColorDock::buildWorkingPage()
 	busy->setRange(0, 0); /* indeterminate */
 	busy->setTextVisible(false);
 	v->addWidget(busy);
-	auto *cancel = big_button("PTZ.Colour.Cancel", false, page);
-	v->addWidget(cancel);
+	m_workingCancel = big_button("PTZ.Colour.Cancel", false, page);
+	v->addWidget(m_workingCancel);
 	v->addStretch(1);
-	connect(cancel, &QPushButton::clicked, this, [this]() { m_session->cancel(); });
+	/* During the camera steps Cancel goes back to the card (or does
+	 * nothing while a change is being sent: it is hidden then) */
+	connect(m_workingCancel, &QPushButton::clicked, this, [this]() { m_session->cancelStep(); });
 	return page;
 }
 
@@ -470,6 +483,10 @@ QWidget *ColorDock::buildResultPage()
 	card->addWidget(m_adviceNext);
 	v->addWidget(m_adviceCard);
 
+	/* Phase 3: fix the camera's own settings first, card by card */
+	m_cameraFixButton = big_button("PTZ.Colour.Suggest.Start", true, page);
+	m_cameraFixButton->hide();
+	v->addWidget(m_cameraFixButton);
 	m_fixButton = big_button("PTZ.Colour.Result.Fix", true, page);
 	v->addWidget(m_fixButton);
 	m_afterHint = wrap_label(page);
@@ -522,6 +539,12 @@ QWidget *ColorDock::buildResultPage()
 	connect(m_fixButton, &QPushButton::clicked, this, [this]() {
 		m_fixShown = true;
 		populateResult();
+	});
+	connect(m_cameraFixButton, &QPushButton::clicked, this, [this]() {
+		clearError();
+		m_notice.clear();
+		m_failedLabel.clear();
+		m_session->startSuggestions();
 	});
 	connect(m_saveShotButton, &QPushButton::clicked, this, [this]() { saveClicked(true); });
 	connect(m_saveAllButton, &QPushButton::clicked, this, [this]() { saveClicked(false); });
@@ -595,7 +618,12 @@ void ColorDock::calibrate(PTZDevice *ptz, int preset_id)
 	raiseDock();
 	if (m_session->isBusy())
 		return;
-	if (m_inWizard) {
+	if (m_inWizard && m_session->cameraChangesMade()) {
+		/* The camera was changed: put it back, or keep the changes */
+		if (!leaveCameraStepsAsked() || m_session->isBusy())
+			return;
+		backToPick();
+	} else if (m_inWizard) {
 		/* Don't throw away corners or an unsaved fix without asking */
 		QMessageBox box(this);
 		box.setIcon(QMessageBox::Question);
@@ -920,6 +948,9 @@ void ColorDock::saveClicked(bool for_shot)
 
 void ColorDock::backToPick()
 {
+	/* Start over from the camera steps: the camera may have been changed */
+	if (m_session->cameraChangesMade() && !leaveCameraStepsAsked())
+		return;
 	clearError();
 	m_session->cancel();
 	m_inWizard = false;
@@ -981,9 +1012,27 @@ void ColorDock::showPageForState()
 		showPage(PageCorners);
 		break;
 	case State::ShowResult:
+		/* Back from the camera steps the reading may be a newer one */
+		if (!m_session->isSaved())
+			populateResult();
 		showPage(m_session->isSaved() ? PageSaved : PageResult);
 		break;
+	case State::Suggesting:
+		populateSuggest();
+		showPage(PageSuggest);
+		break;
+	case State::Applying:
+		m_workingLabel->setText(tr_text(m_session->readingCameraSettings() ? "PTZ.Colour.Suggest.Reading"
+										   : "PTZ.Colour.Suggest.Applying"));
+		showPage(PageWorking);
+		break;
+	case State::Remeasuring:
+		m_workingLabel->setText(tr_text("PTZ.Colour.Suggest.Remeasuring"));
+		showPage(PageWorking);
+		break;
 	}
+	/* A change being sent can't be stopped halfway */
+	m_workingCancel->setVisible(m_session->state() != State::Applying || m_session->readingCameraSettings());
 }
 
 void ColorDock::onFrameReady(const QImage &image)
@@ -1057,6 +1106,37 @@ void ColorDock::showEvent(QShowEvent *event)
 {
 	QFrame::showEvent(event);
 	m_session->setDetectPaused(false);
+	/* Watch the dock window for being closed (hidden behind a tab is not
+	 * closed: the camera steps go on) */
+	if (!m_watchedDock) {
+		for (QWidget *w = parentWidget(); w; w = w->parentWidget()) {
+			if (auto *dock = qobject_cast<QDockWidget *>(w)) {
+				m_watchedDock = dock;
+				dock->installEventFilter(this);
+				break;
+			}
+		}
+	}
+}
+
+bool ColorDock::eventFilter(QObject *watched, QEvent *event)
+{
+	if (watched == m_watchedDock && event->type() == QEvent::Close) {
+		/* Give the camera back: autosave and automatic moves resume. When
+		 * the camera was changed, ask whether to put it back; a change
+		 * being sent is finished first (never cut halfway) */
+		if (m_session->cameraChangesMade() && m_watchedDock->isVisible()) {
+			if (!leaveCameraStepsAsked()) {
+				event->ignore();
+				return true; /* stay */
+			}
+		} else {
+			m_session->leaveCameraSteps(ColorSession::CameraLeave::Keep);
+			/* Outside the camera steps: the measuring lease */
+			m_session->giveCameraBack(nullptr);
+		}
+	}
+	return QFrame::eventFilter(watched, event);
 }
 
 void ColorDock::hideEvent(QHideEvent *event)
@@ -1119,7 +1199,19 @@ void ColorDock::updateLiveBanner()
 	PTZDevice *ptz = m_inWizard ? m_session->device() : m_device.data();
 	bool on_air = ptz && ptz->isLive();
 	bool live = obs_frontend_streaming_active() || obs_frontend_recording_active();
-	if (on_air) {
+	/* The service started while nobody can see this dock: give the camera
+	 * back so scene moves and autosave work on air (changes are kept) */
+	if (live && !m_wasLive && !isVisible())
+		m_session->giveCameraBack("PTZ.Colour.Suggest.EndedOnAir");
+	m_wasLive = live;
+	using State = ColorSession::State;
+	State st = m_session->state();
+	bool camera_steps = st == State::Suggesting || st == State::Applying || st == State::Remeasuring;
+	if (camera_steps && m_session->changesNeedOnAirConfirmation()) {
+		/* Measuring is still invisible, but camera changes are not */
+		m_liveBanner->setText(tr_text("PTZ.Colour.Suggest.OnAirBanner"));
+		m_liveBanner->show();
+	} else if (on_air) {
 		m_liveBanner->setText(tr_text("PTZ.Colour.OnAir"));
 		m_liveBanner->show();
 	} else if (live) {
@@ -1151,7 +1243,18 @@ void ColorDock::populateResult()
 	for (const auto &item : advice.items)
 		if (advice_is_change(item.kind))
 			changes++;
-	if (m_session->cameraIsClose() || changes == 0)
+	/* Phase 3: offer to fix the camera itself, card by card, before the
+	 * colour fix (not after the colour touch-up, nor once saved) */
+	const int camera_cards =
+		(!m_fixShown && !m_session->isSaved() && m_session->device() && !ptzcolor::cameraSettled(advice.facts))
+			? cameraSuggestionCount()
+			: 0;
+	const bool offer_camera = camera_cards > 0;
+	if (offer_camera && camera_cards == 1)
+		m_summaryLabel->setText(tr_text("PTZ.Colour.Suggest.FoundOne"));
+	else if (offer_camera)
+		m_summaryLabel->setText(QString(obs_module_text("PTZ.Colour.Suggest.Found")).arg(camera_cards));
+	else if (m_session->cameraIsClose() || changes == 0)
 		m_summaryLabel->setText(tr_text("PTZ.Colour.Result.Close"));
 	else if (changes == 1)
 		m_summaryLabel->setText(tr_text("PTZ.Colour.Result.SuggestionsOne"));
@@ -1181,9 +1284,15 @@ void ColorDock::populateResult()
 	m_chartView->setSpots(m_session->reading().spots, spot_de);
 
 	showAdvice();
+	/* The cards say the same things one at a time */
+	if (offer_camera)
+		m_adviceCard->hide();
 
 	bool can_save = m_fixShown;
+	m_cameraFixButton->setVisible(offer_camera);
+	m_cameraFixButton->setDefault(offer_camera);
 	m_fixButton->setVisible(!m_fixShown);
+	m_fixButton->setDefault(!offer_camera);
 	m_afterHint->setVisible(m_fixShown && m_session->accuracy() == ptzcolor::Accuracy::NeedsWork);
 	m_afterHint->setText(tr_text("PTZ.Colour.Result.StillNeedsWork"));
 	m_saveShotButton->setVisible(can_save && m_session->canSaveForShot());
@@ -1261,6 +1370,404 @@ QString ColorDock::wizardTitle() const
 	if (camera.isEmpty())
 		return QString();
 	return QString(obs_module_text("PTZ.Colour.CameraShot")).arg(camera, m_session->shotName());
+}
+
+/* ------------------------------------------------------------------ camera suggestions (Phase 3) */
+
+QWidget *ColorDock::buildSuggestPage()
+{
+	auto *scroll = new QScrollArea(this);
+	scroll->setWidgetResizable(true);
+	scroll->setFrameShape(QFrame::NoFrame);
+	auto *page = new QWidget(scroll);
+	auto *v = new QVBoxLayout(page);
+
+	m_suggestTitle = wrap_label(page);
+	v->addWidget(m_suggestTitle);
+	auto *heading = wrap_label(page, 1.3, true);
+	heading->setText(tr_text("PTZ.Colour.Suggest.Title"));
+	v->addWidget(heading);
+	m_suggestPaused = wrap_label(page, 0.9);
+	m_suggestPaused->setText(tr_text("PTZ.Colour.Suggest.Paused"));
+	v->addWidget(m_suggestPaused);
+	m_suggestCount = wrap_label(page, 0.9);
+	v->addWidget(m_suggestCount);
+
+	/* What the last change did */
+	m_outcomeRow = new QWidget(page);
+	auto *orow = new QHBoxLayout(m_outcomeRow);
+	orow->setContentsMargins(0, 0, 0, 0);
+	m_outcomeLabel = wrap_label(m_outcomeRow, 1.1, true);
+	orow->addWidget(m_outcomeLabel, 1);
+	m_outcomeUndo = big_button("PTZ.Colour.Suggest.Undo", false, m_outcomeRow);
+	orow->addWidget(m_outcomeUndo);
+	m_outcomeRow->hide();
+	v->addWidget(m_outcomeRow);
+
+	m_noticeLabel = wrap_label(page);
+	m_noticeLabel->setStyleSheet(
+		"QLabel { background: rgba(242, 201, 76, 40); border-radius: 4px; padding: 6px; }");
+	m_noticeLabel->hide();
+	v->addWidget(m_noticeLabel);
+
+	/* One card */
+	auto *frame = new QFrame(page);
+	frame->setFrameShape(QFrame::StyledPanel);
+	m_cardFrame = frame;
+	auto *card = new QVBoxLayout(m_cardFrame);
+	m_cardText = wrap_label(m_cardFrame, 1.15);
+	card->addWidget(m_cardText);
+	m_cardChange = wrap_label(m_cardFrame, 1.15, true);
+	card->addWidget(m_cardChange);
+	m_cardByHand = wrap_label(m_cardFrame);
+	card->addWidget(m_cardByHand);
+	m_cardSteps = wrap_label(m_cardFrame);
+	m_cardSteps->setContentsMargins(8, 0, 0, 0);
+	card->addWidget(m_cardSteps);
+	auto *buttons = new QHBoxLayout();
+	m_applyButton = big_button("PTZ.Colour.Suggest.Apply", true, m_cardFrame);
+	buttons->addWidget(m_applyButton, 1);
+	m_checkAgainButton = big_button("PTZ.Colour.Suggest.CheckAgain", true, m_cardFrame);
+	buttons->addWidget(m_checkAgainButton, 1);
+	m_skipButton = big_button("PTZ.Colour.Suggest.Skip", false, m_cardFrame);
+	buttons->addWidget(m_skipButton);
+	card->addLayout(buttons);
+	v->addWidget(m_cardFrame);
+
+	/* Nothing left to change on the camera: the colour touch-up */
+	m_settledFrame = new QWidget(page);
+	auto *settled = new QVBoxLayout(m_settledFrame);
+	settled->setContentsMargins(0, 0, 0, 0);
+	m_settledLabel = wrap_label(m_settledFrame, 1.15, true);
+	m_settledLabel->setText(tr_text("PTZ.Colour.Suggest.ContinueColour"));
+	settled->addWidget(m_settledLabel);
+	m_continueButton = big_button("PTZ.Colour.Suggest.ContinueColourButton", true, m_settledFrame);
+	settled->addWidget(m_continueButton);
+	v->addWidget(m_settledFrame);
+
+	m_leaveButton = big_button("PTZ.Colour.Suggest.Leave", false, page);
+	v->addWidget(m_leaveButton);
+	m_undoAllButton = big_button("PTZ.Colour.Suggest.UndoAll", false, page);
+	v->addWidget(m_undoAllButton);
+	auto *over = big_button("PTZ.Colour.Result.StartOver", false, page);
+	v->addWidget(over);
+	v->addStretch(1);
+	scroll->setWidget(page);
+
+	connect(m_applyButton, &QPushButton::clicked, this, [this]() {
+		if (!confirmCameraChange())
+			return;
+		clearError();
+		m_notice.clear();
+		m_failedLabel.clear();
+		if (!m_session->applySuggestion(0, true))
+			populateSuggest(); /* the camera moved on meanwhile: show the new card */
+	});
+	connect(m_skipButton, &QPushButton::clicked, this, [this]() {
+		clearError();
+		m_notice.clear();
+		m_failedLabel.clear();
+		m_session->skipSuggestion(0);
+	});
+	connect(m_checkAgainButton, &QPushButton::clicked, this, [this]() {
+		clearError();
+		m_notice.clear();
+		m_failedLabel.clear();
+		m_session->remeasure();
+	});
+	connect(m_outcomeUndo, &QPushButton::clicked, this, [this]() {
+		if (!confirmCameraChange())
+			return;
+		clearError();
+		m_notice.clear();
+		m_failedLabel.clear();
+		m_session->undoLast(true);
+	});
+	connect(m_undoAllButton, &QPushButton::clicked, this, [this]() {
+		if (!confirmCameraChange())
+			return;
+		clearError();
+		m_notice.clear();
+		m_failedLabel.clear();
+		m_session->undoAll(true);
+	});
+	connect(m_continueButton, &QPushButton::clicked, this, &ColorDock::continueToColour);
+	connect(m_leaveButton, &QPushButton::clicked, this, [this]() {
+		/* Leave the camera as it is and go on to the colour touch-up; if
+		 * the newest reading is out of date, read the card again first */
+		if (m_session->readingOutOfDate()) {
+			clearError();
+			m_session->endSuggestions();
+			return;
+		}
+		continueToColour();
+	});
+	connect(over, &QPushButton::clicked, this, &ColorDock::backToPick);
+	return scroll;
+}
+
+void ColorDock::continueToColour()
+{
+	clearError();
+	m_notice.clear();
+	m_failedLabel.clear();
+	/* The result page then shows the camera with the touch-up, ready to save.
+	 * The session picks the kind of fix for this run only (the Advanced
+	 * "colour only" choice is left as the operator set it) */
+	m_fixShown = true;
+	if (!m_session->continueToColour()) {
+		m_fixShown = false;
+		populateSuggest();
+	}
+}
+
+bool ColorDock::leaveCameraStepsAsked()
+{
+	if (!m_session->cameraChangesMade()) {
+		m_session->leaveCameraSteps(ColorSession::CameraLeave::Keep);
+		return true;
+	}
+	QMessageBox box(this);
+	box.setIcon(QMessageBox::Question);
+	box.setWindowTitle(tr_text("PTZ.Colour.Leave.Title"));
+	box.setText(tr_text("PTZ.Colour.Leave.Text"));
+	QPushButton *put_back = box.addButton(tr_text("PTZ.Colour.Leave.PutBack"), QMessageBox::AcceptRole);
+	QPushButton *keep = box.addButton(tr_text("PTZ.Colour.Leave.Keep"), QMessageBox::DestructiveRole);
+	QPushButton *stay = box.addButton(tr_text("PTZ.Colour.Leave.Stay"), QMessageBox::RejectRole);
+	box.setDefaultButton(stay);
+	box.exec();
+	if (box.clickedButton() == put_back) {
+		/* Putting the camera back is a camera change too */
+		if (m_session->changesNeedOnAirConfirmation()) {
+			QMessageBox confirm(this);
+			confirm.setIcon(QMessageBox::Warning);
+			confirm.setWindowTitle(tr_text("PTZ.Colour.Suggest.OnAirConfirmTitle"));
+			confirm.setText(tr_text("PTZ.Colour.Suggest.OnAirConfirm"));
+			QPushButton *go = confirm.addButton(tr_text("PTZ.Colour.Suggest.OnAirConfirmButton"),
+							    QMessageBox::AcceptRole);
+			QPushButton *cancel = confirm.addButton(tr_text("PTZ.Colour.Cancel"), QMessageBox::RejectRole);
+			confirm.setDefaultButton(cancel);
+			confirm.exec();
+			if (confirm.clickedButton() != go)
+				return false;
+		}
+		clearError();
+		m_notice.clear();
+		m_session->leaveCameraSteps(ColorSession::CameraLeave::PutBack);
+		return true;
+	}
+	if (box.clickedButton() == keep) {
+		m_session->leaveCameraSteps(ColorSession::CameraLeave::Keep);
+		return true;
+	}
+	return false;
+}
+
+bool ColorDock::confirmCameraChange()
+{
+	if (!m_session->changesNeedOnAirConfirmation())
+		return true;
+	QMessageBox box(this);
+	box.setIcon(QMessageBox::Warning);
+	box.setWindowTitle(tr_text("PTZ.Colour.Suggest.OnAirConfirmTitle"));
+	box.setText(tr_text("PTZ.Colour.Suggest.OnAirConfirm"));
+	QPushButton *go = box.addButton(tr_text("PTZ.Colour.Suggest.OnAirConfirmButton"), QMessageBox::AcceptRole);
+	QPushButton *cancel = box.addButton(tr_text("PTZ.Colour.Cancel"), QMessageBox::RejectRole);
+	box.setDefaultButton(cancel);
+	box.exec();
+	/* The session may have moved on while the question was open */
+	return box.clickedButton() == go && m_session->state() == ColorSession::State::Suggesting;
+}
+
+int ColorDock::cameraSuggestionCount() const
+{
+	PTZDevice *ptz = m_session->device();
+	if (!ptz || !m_session->hasResult())
+		return 0;
+	const auto cards = ptzcolor::suggestCameraChanges(m_session->advice(),
+							  ptzcolor::grayBalance(m_session->reading().measured),
+							  ColorSession::cameraState(ptz));
+	int n = 0;
+	for (const auto &c : cards)
+		if (c.kind != ptzcolor::SuggestionKind::BlackLevelInfo)
+			n++;
+	return n;
+}
+
+void ColorDock::populateSuggest()
+{
+	if (!m_suggestTitle)
+		return;
+	const auto &cards = m_session->suggestions();
+	const bool stale = m_session->readingOutOfDate();
+	const bool lost = m_session->lastRemeasureFailed();
+	const bool in_range = !stale && m_session->suggestionsSettled();
+	/* No card left although the camera is not in range: some were skipped
+	 * or undone. The touch-up then fixes the rest (brightness included) */
+	const bool partly = !stale && !in_range && cards.empty();
+	const bool settled = in_range || partly;
+	const bool busy = m_session->state() != ColorSession::State::Suggesting;
+
+	m_suggestTitle->setText(wizardTitle());
+	m_suggestPaused->setVisible(m_session->holdsLease());
+
+	/* "Step n of m": things dealt with and things left (information-only
+	 * cards and repeats of a step-wise card don't count) */
+	bool real_card = false;
+	for (const auto &c : cards)
+		if (c.kind != ptzcolor::SuggestionKind::BlackLevelInfo)
+			real_card = true;
+	const auto position = m_session->stepPosition();
+	m_suggestCount->setVisible(!stale && real_card && position.second > 1);
+	m_suggestCount->setText(
+		QString(obs_module_text("PTZ.Colour.Suggest.Count")).arg(position.first).arg(position.second));
+
+	/* What the last change did */
+	auto outcome = m_session->lastOutcome();
+	auto judged = m_session->lastApplied();
+	if (outcome && judged && !stale) {
+		const bool by_hand = m_session->lastOutcomeByHand();
+		const bool mode_switch = judged->kind == ptzcolor::SuggestionKind::ManualExposureMode ||
+					 judged->kind == ptzcolor::SuggestionKind::ManualColourMode;
+		const char *key = by_hand ? "PTZ.Colour.Suggest.NoChangeByHand" : "PTZ.Colour.Suggest.NoChange";
+		QString style = QStringLiteral("QLabel { }");
+		bool offer_undo = !by_hand && m_session->canUndoLast();
+		if (outcome->outcome == ptzcolor::Outcome::Better) {
+			key = "PTZ.Colour.Suggest.Better";
+			style = QStringLiteral("QLabel { color: #3aa757; }");
+			offer_undo = false;
+		} else if (mode_switch && !by_hand) {
+			/* After a switch to manual the camera uses its own stored
+			 * values; the next card corrects them, so undoing it would
+			 * only bring the same card back */
+			key = "PTZ.Colour.Suggest.ModeSwitched";
+			offer_undo = false;
+		} else if (outcome->outcome == ptzcolor::Outcome::Worse) {
+			key = by_hand ? "PTZ.Colour.Suggest.WorseByHand" : "PTZ.Colour.Suggest.Worse";
+			style = QStringLiteral("QLabel { color: #e0a030; }");
+		}
+		m_outcomeLabel->setText(tr_text(key));
+		m_outcomeLabel->setStyleSheet(style);
+		m_outcomeUndo->setVisible(offer_undo);
+		m_outcomeRow->show();
+	} else if (stale && m_session->canUndoLast()) {
+		/* The card wasn't found after a change: Undo is still offered */
+		m_outcomeLabel->clear();
+		m_outcomeUndo->show();
+		m_outcomeRow->show();
+	} else {
+		m_outcomeRow->hide();
+	}
+
+	m_noticeLabel->setText(m_notice);
+	m_noticeLabel->setVisible(!m_notice.isEmpty());
+
+	/* The card */
+	m_cardChange->hide();
+	m_cardByHand->hide();
+	m_cardSteps->hide();
+	m_applyButton->hide();
+	m_checkAgainButton->hide();
+	m_skipButton->hide();
+	if (stale) {
+		/* The camera changed but the card couldn't be read since: read it
+		 * again before anything else is changed */
+		m_cardText->setText(
+			tr_text(lost ? m_session->lastRemeasureFailKey() : "PTZ.Colour.Suggest.CheckFirst"));
+		m_checkAgainButton->show();
+		m_cardFrame->show();
+	} else if (!cards.empty()) {
+		const ptzcolor::Suggestion &card = cards.front();
+		m_cardText->setText(ColorSession::suggestionText(card));
+		/* Cards whose sentence has no values (mode switches, one-push)
+		 * still show the change in camera terms */
+		const bool mode_card = card.kind == ptzcolor::SuggestionKind::ManualExposureMode ||
+				       card.kind == ptzcolor::SuggestionKind::ManualColourMode;
+		if ((card.textArgs.empty() || mode_card) && !card.changes.empty() && card.applicable) {
+			QStringList lines;
+			PTZDevice *ptz = m_session->device();
+			for (const auto &ch : card.changes) {
+				QString label = QString::fromStdString(ch.key);
+				if (ptz)
+					for (const auto &c : ptz->pictureControls())
+						if (c.key == label)
+							label = c.label;
+				lines << QStringLiteral("%1: %2 → %3")
+						 .arg(label, QString::fromStdString(ch.fromLabel),
+						      QString::fromStdString(ch.toLabel));
+			}
+			/* A switch to manual makes the camera use the values it has
+			 * stored, which can be quite different: say so up front */
+			if (mode_card)
+				lines << tr_text("PTZ.Colour.Suggest.ModeJump");
+			m_cardChange->setText(lines.join(QLatin1Char('\n')));
+			m_cardChange->show();
+		}
+		if (card.applicable) {
+			m_applyButton->show();
+			m_applyButton->setEnabled(!busy);
+			m_applyButton->setDefault(true);
+		} else {
+			const QStringList steps = ColorSession::suggestionInstructions(card, m_session->device());
+			QStringList numbered;
+			for (int i = 0; i < steps.size(); i++)
+				numbered << QStringLiteral("%1. %2").arg(i + 1).arg(steps[i]);
+			const bool is_info = card.kind == ptzcolor::SuggestionKind::BlackLevelInfo;
+			if (!is_info) {
+				m_cardByHand->setText(tr_text(m_failedLabel.isEmpty()
+								      ? "PTZ.Colour.Suggest.ByHand"
+								      : "PTZ.Colour.Suggest.NotAdjustable"));
+				m_cardByHand->show();
+			}
+			m_cardSteps->setText(numbered.join(QLatin1Char('\n')));
+			m_cardSteps->setVisible(!numbered.isEmpty());
+			m_checkAgainButton->show();
+			m_checkAgainButton->setDefault(true);
+		}
+		m_skipButton->show();
+		m_cardFrame->show();
+	} else {
+		m_cardFrame->hide();
+	}
+
+	/* Done with the camera: the colour touch-up */
+	m_settledLabel->setText(
+		tr_text(in_range ? "PTZ.Colour.Suggest.ContinueColour" : "PTZ.Colour.Suggest.ContinueColourPartial"));
+	m_settledFrame->setVisible(settled);
+	m_continueButton->setDefault(settled && cards.empty());
+	m_leaveButton->setVisible(!settled);
+	m_undoAllButton->setEnabled(m_session->canUndoAll());
+}
+
+void ColorDock::onSuggestionsChanged()
+{
+	if (m_session->state() == ColorSession::State::Suggesting)
+		populateSuggest();
+}
+
+void ColorDock::onOutcomeReady()
+{
+	if (m_session->state() == ColorSession::State::Suggesting)
+		populateSuggest();
+	/* The result page shows the newest reading too */
+	populateResult();
+}
+
+void ColorDock::onApplyFailed(const QString &control)
+{
+	/* The card comes back as steps to do by hand (suggestionsChanged
+	 * follows); say why */
+	m_failedLabel = control;
+	if (m_session->state() == ColorSession::State::Suggesting)
+		populateSuggest();
+}
+
+void ColorDock::onUndoAllFinished(bool ok, const QStringList &failed_controls)
+{
+	m_failedLabel.clear();
+	m_notice = ok ? tr_text("PTZ.Colour.Suggest.UndoAllDone")
+		      : QString(obs_module_text("PTZ.Colour.Suggest.UndoAllFailed"))
+				   .arg(failed_controls.join(QStringLiteral(", ")));
 }
 
 /* ------------------------------------------------------------------ misc */

@@ -22,14 +22,10 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include "calib-lease.hpp"
 #include "color-filter.hpp"
 #include "ptz-device.hpp"
 #include "ptz.h"
-
-struct ColorSession::Life {
-	std::mutex mutex;
-	ColorSession *self = nullptr;
-};
 
 namespace {
 
@@ -168,14 +164,9 @@ ColorSession::DetectHint hint_for_reason(const std::string &reason, bool card_se
 
 } // namespace
 
-/* Posts `fn` to the session's thread while it is alive. Called from worker
- * threads; the lock makes the liveness check and the post atomic with
- * respect to the destructor. Qt drops events posted to a deleted object */
-template<class F> void ColorSession::postBack(const std::shared_ptr<Life> &life, F &&fn)
+QImage ColorSession::imageFromFrame(const CapturedFrame &frame)
 {
-	std::lock_guard<std::mutex> lock(life->mutex);
-	if (life->self)
-		QMetaObject::invokeMethod(life->self, std::forward<F>(fn), Qt::QueuedConnection);
+	return frame_to_image(frame);
 }
 
 ColorSession::ColorSession(QObject *parent) : QObject(parent), m_life(std::make_shared<Life>())
@@ -201,7 +192,7 @@ PTZDevice *ColorSession::device() const
 bool ColorSession::isBusy() const
 {
 	return m_state == State::Capturing || m_state == State::Reading || m_state == State::Saving ||
-	       m_state == State::Verifying;
+	       m_state == State::Verifying || m_state == State::Applying || m_state == State::Remeasuring;
 }
 
 bool ColorSession::canSaveForShot() const
@@ -232,6 +223,9 @@ bool ColorSession::cameraIsLive() const
 bool ColorSession::start(PTZDevice *ptz, int preset_id)
 {
 	m_generation++;
+	/* A new calibration: the previous one's camera steps end here (the
+	 * lease is given back; the camera keeps its current settings) */
+	resetSuggestions();
 	m_device = ptz;
 	m_presetId = (ptz && preset_id >= 0 && presetExists(ptz, preset_id)) ? preset_id : AllShots;
 	m_frame.reset();
@@ -277,6 +271,11 @@ bool ColorSession::start(PTZDevice *ptz, int preset_id)
 	OBSSourceAutoRelease filter = ptz_color_filter_ensure_first(source);
 	if (!existing && filter)
 		ptz_color_filter_set_model(filter, modelJsonForShot(ptz, ptz->lastRecalledPreset()).toStdString());
+	/* Read the camera's picture settings now (inquiries only, never seen on
+	 * air), so the white balance in Kelvin is the camera's real one by the
+	 * time the card is read */
+	if (!ptz->pictureControls().isEmpty())
+		ptz->refreshPicture();
 	emit started();
 	return true;
 }
@@ -447,7 +446,12 @@ bool ColorSession::read()
 	auto frame = m_frame;
 	ptzcolor::Quad quad = m_quad;
 	ptzcolor::FitMode mode = m_mode;
+	/* The camera's own white balance setting, so a Kelvin tip shows real
+	 * numbers; and the frame rate, for the flicker tip */
+	if (m_device && m_device->confirmedPictureValue(QString::fromUtf8(ptzcolor::kKeyWbMode)))
+		m_kelvin = kelvinFromCamera(m_device);
 	std::optional<double> kelvin = m_kelvin;
+	std::optional<double> fps = outputFps();
 	/* Corners the detector found (and nobody moved): its patches, in the
 	 * orientation it checked while leaving out clipped, covered and uneven
 	 * patches. readRegion() would choose the orientation again by its own
@@ -457,7 +461,7 @@ bool ColorSession::read()
 		detected = m_detected;
 	/* Corners placed by hand with "Any card": try every chart */
 	const bool any_chart = !detected && !m_chartKnown;
-	workerPool()->start([life, gen, frame, quad, chart, mode, kelvin, detected, any_chart]() {
+	workerPool()->start([life, gen, frame, quad, chart, mode, kelvin, fps, detected, any_chart]() {
 		auto job = std::make_shared<ReadJob>();
 		if (detected) {
 			const ptzcolor::ChartDef *found = ptzcolor::findChart(detected->chartId);
@@ -483,10 +487,11 @@ bool ColorSession::read()
 		if (job->reading.ok && !job->reading.measured.empty()) {
 			job->model = ptzcolor::fit(job->reading.measured, mode);
 			job->evaluation = ptzcolor::evaluate(job->reading.measured, job->model);
-			job->advice = ptzcolor::cameraAdvice(job->reading.measured, kelvin);
+			job->advice = ptzcolor::cameraAdvice(job->reading.measured, kelvin, fps);
 			job->close = ptzcolor::isClose(job->advice.facts);
 		}
-		postBack(life, [life, gen, job]() {
+		const bool from_detector = detected.has_value();
+		postBack(life, [life, gen, job, from_detector]() {
 			ColorSession *self = life->self;
 			if (!self || self->m_generation != gen)
 				return;
@@ -505,6 +510,7 @@ bool ColorSession::read()
 			self->m_saved = false;
 			self->m_lutPath.clear();
 			self->m_verification.reset();
+			self->m_readFromDetector = from_detector;
 			/* Same corners, in the order the card was really held */
 			self->m_quad = job->reading.quad;
 			if (self->m_frame)
@@ -658,6 +664,9 @@ bool ColorSession::verify()
 void ColorSession::cancel()
 {
 	m_generation++; /* also drops a live search; setState stops its timer */
+	/* Camera steps end; the lease is given back (a change being sent is
+	 * not put back: the camera keeps what it has confirmed) */
+	resetSuggestions();
 	m_stable = State::Idle;
 	setState(State::Idle);
 }
@@ -668,6 +677,12 @@ void ColorSession::fail(const char *locale_key)
 	if (back == State::Capturing || back == State::Reading || back == State::Saving || back == State::Verifying ||
 	    back == State::Detecting)
 		back = State::Idle;
+	/* Camera steps: back to the card, or to the result once the lease is gone */
+	if (back == State::Applying || back == State::Remeasuring)
+		back = State::Suggesting;
+	if (back == State::Suggesting && !holdsLease())
+		back = m_hasResult ? State::ShowResult : State::Idle;
+	m_busy = Busy::None;
 	setState(back);
 	emit error(text(locale_key));
 }
@@ -790,6 +805,8 @@ void ColorSession::waitForWorkers()
 
 extern "C" void ptz_unload_color(void)
 {
+	/* Give every camera back (autosave and automatic moves resume) */
+	CalibLease::releaseAll();
 	ColorSession::waitForWorkers();
 }
 
@@ -814,6 +831,13 @@ void ColorSession::setState(State s)
 		m_detectPaused = false;
 	}
 	m_state = s;
+	/* Something happened: the camera stays held a while longer */
+	if (holdsLease())
+		restartIdle();
+	updateMeasureLease(s);
+	/* leaveCameraSteps(Keep) waited for a change to finish */
+	if (m_leavePending && s != State::Applying && s != State::Reading)
+		QTimer::singleShot(0, this, [this]() { finishPendingLeave(); });
 	emit stateChanged(s);
 }
 

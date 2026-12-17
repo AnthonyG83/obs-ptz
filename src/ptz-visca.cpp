@@ -927,6 +927,12 @@ void PTZVisca::focus_onetouch()
 	send(VISCA_CAM_Focus_OneTouch);
 }
 
+bool PTZVisca::triggerWhiteBalanceOnePush()
+{
+	send(VISCA_CAM_WB_OnePushTrigger);
+	return true;
+}
+
 void PTZVisca::memory_reset(int i)
 {
 	send(VISCA_CAM_Memory_Reset, {i});

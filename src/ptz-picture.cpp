@@ -35,6 +35,40 @@ QString PTZPictureControl::valueText(int value) const
 	return QString::number(value);
 }
 
+bool PTZPictureControl::allows(int value) const
+{
+	if (!options.isEmpty()) {
+		for (const auto &o : options)
+			if (o.first == value)
+				return true;
+		return false;
+	}
+	if (value < min || value > max)
+		return false;
+	return (value - min) % std::max(step, 1) == 0;
+}
+
+std::optional<double> PTZPictureControl::number(int value) const
+{
+	auto it = numbers.constFind(value);
+	if (it == numbers.cend())
+		return std::nullopt;
+	return *it;
+}
+
+QString PTZPictureControl::role(int value) const
+{
+	return roles.value(value);
+}
+
+std::optional<int> PTZPictureControl::valueForRole(const QString &r) const
+{
+	for (auto it = roles.cbegin(); it != roles.cend(); ++it)
+		if (it.value() == r)
+			return it.key();
+	return std::nullopt;
+}
+
 bool ptz_picture_control_active(const QList<PTZPictureControl> &controls, const PTZPictureControl &c,
 				const QVariantMap &values)
 {

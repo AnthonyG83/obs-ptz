@@ -97,6 +97,7 @@ target_sources(
     src/ptz-controls.cpp
     src/ptz-device.cpp
     src/ptz-device-hall.cpp
+    src/ptz-device-calib.cpp
     src/ptz-picture.cpp
     src/ptz-picture.hpp
     src/ptz-websocket.cpp
@@ -136,6 +137,11 @@ target_sources(
     src/color/chart-view.hpp
     src/color/chart-detect.cpp
     src/color/chart-detect.hpp
+    src/color/camera-advisor.cpp
+    src/color/camera-advisor.hpp
+    src/color/calib-lease.cpp
+    src/color/calib-lease.hpp
+    src/color/color-session-suggest.cpp
 )
 
 option(ENABLE_USB_CAM "Enable USB camera support" ON)
@@ -214,6 +220,17 @@ if(ENABLE_TESTS)
   )
   target_include_directories(ptz-color-detect-tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
   add_test(NAME ptz-color-detect-tests COMMAND ptz-color-detect-tests --quick)
+  # Camera-settings suggestions (Phase 3): pure C++, no OBS, no Qt
+  add_executable(
+    ptz-color-advisor-tests
+    tests/color/test_camera_advisor.cpp
+    src/color/camera-advisor.cpp
+    src/color/camera-advisor.hpp
+    src/color/color-math.cpp
+    src/color/color-math.hpp
+  )
+  target_include_directories(ptz-color-advisor-tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+  add_test(NAME ptz-color-advisor-tests COMMAND ptz-color-advisor-tests)
 endif()
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})

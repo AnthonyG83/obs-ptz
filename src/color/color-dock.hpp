@@ -36,6 +36,21 @@
  * while the dock is hidden (show/hide events) and stops when the wizard
  * leaves the hold page (the session leaves Detecting).
  *
+ * Phase 3: camera suggestions. When the reading shows something to fix on
+ * the camera, the result page offers "Fix the camera"
+ * (ColorSession::startSuggestions). PageSuggest then shows ONE card at a
+ * time: a plain sentence with the change in camera terms ("F4 → F2.8") and
+ * Apply / Skip, or, when the camera can't take the change (USB cameras, a
+ * control that didn't confirm), numbered steps to do it by hand with
+ * "Done, check again" / Skip. After each change the card is measured again
+ * and the page says "Better ✓", or offers Undo. "Undo all" is always on the
+ * page. When the camera is in range (or the operator leaves it as it is)
+ * "Camera is set. Now add a final colour touch-up?" fits the colour-only
+ * fix on the corrected camera (ColorSession::continueToColour) and the
+ * result page offers Save. While the camera is on air or OBS is streaming
+ * or recording the banner says camera changes will be seen, and every
+ * Apply / Undo asks once more. Closing the dock gives the camera back.
+ *
  * Phase 1 additions: a PageSaved page ("Done ... now uses this colour fix",
  * Check it, Calibrate another), ColorDock::instance() and calibrate() so the
  * PTZ dock's "Calibrate..." actions open this dock on a camera and shot.
@@ -74,6 +89,7 @@ public:
 		PageResult,    /* accuracy word before -> after, advice cards, Details, Save for this shot /
 				  Save for all shots, Take a new picture, Start over, Adjust corners */
 		PageSaved,     /* "Done. <camera> - <shot> now uses this colour fix", Check it, Calibrate another */
+		PageSuggest,   /* Phase 3: one camera suggestion card, outcome, Undo / Undo all, colour touch-up */
 		PageCount
 	};
 
@@ -104,8 +120,15 @@ private slots:
 	void onError(const QString &message);
 	void onDetectionUpdated();
 	void updateLiveBanner();
+	/* Phase 3 */
+	void onSuggestionsChanged();
+	void onOutcomeReady();
+	void onApplyFailed(const QString &control);
+	void onUndoAllFinished(bool ok, const QStringList &failed_controls);
 
 protected:
+	/* Closing the dock (its QDockWidget) gives the camera back */
+	bool eventFilter(QObject *watched, QEvent *event) override;
 	/* Pause the live search while nobody can see it */
 	void showEvent(QShowEvent *event) override;
 	void hideEvent(QHideEvent *event) override;
@@ -118,6 +141,19 @@ private:
 	QWidget *buildWorkingPage();
 	QWidget *buildResultPage();
 	QWidget *buildSavedPage();
+	QWidget *buildSuggestPage();
+	void populateSuggest();
+	/* On air / streaming / recording: asks before a camera change. True
+	 * when the change may go ahead */
+	bool confirmCameraChange();
+	/* Cards the camera would get, for the result page (info cards left out) */
+	int cameraSuggestionCount() const;
+	/* Camera steps done: the colour touch-up on the corrected camera */
+	void continueToColour();
+	/* Leaving the camera steps (close, Start over, another calibration):
+	 * when the camera was changed, asks "Put the camera back / Keep the
+	 * changes / Stay" and leaves accordingly. False: stay */
+	bool leaveCameraStepsAsked();
 	void showPage(Page page);
 	void showPageForState();
 	void updateHoldPage();
@@ -163,6 +199,7 @@ private:
 	bool m_fixShown = false;              /* result page: "Fix the colour" pressed */
 	bool m_refreshing = false;
 	QTimer *m_liveTimer = nullptr;
+	bool m_wasLive = false; /* streaming or recording at the last poll */
 
 	QStackedWidget *m_stack = nullptr;
 	QLabel *m_liveBanner = nullptr;
@@ -214,4 +251,35 @@ private:
 	/* PageSaved */
 	QLabel *m_savedLabel = nullptr;
 	QLabel *m_verifyLabel = nullptr;
+
+	/* PageWorking */
+	QPushButton *m_workingCancel = nullptr;
+
+	/* PageResult (Phase 3) */
+	QPushButton *m_cameraFixButton = nullptr; /* "Fix the camera" */
+
+	/* PageSuggest */
+	QLabel *m_suggestTitle = nullptr;
+	QLabel *m_suggestPaused = nullptr;
+	QLabel *m_suggestCount = nullptr;
+	QWidget *m_outcomeRow = nullptr;
+	QLabel *m_outcomeLabel = nullptr;
+	QPushButton *m_outcomeUndo = nullptr;
+	QLabel *m_noticeLabel = nullptr;
+	QWidget *m_cardFrame = nullptr;
+	QLabel *m_cardText = nullptr;
+	QLabel *m_cardChange = nullptr;
+	QLabel *m_cardByHand = nullptr;
+	QLabel *m_cardSteps = nullptr;
+	QPushButton *m_applyButton = nullptr;
+	QPushButton *m_checkAgainButton = nullptr;
+	QPushButton *m_skipButton = nullptr;
+	QWidget *m_settledFrame = nullptr;
+	QLabel *m_settledLabel = nullptr;
+	QPushButton *m_continueButton = nullptr;
+	QPushButton *m_leaveButton = nullptr;
+	QPushButton *m_undoAllButton = nullptr;
+	QString m_notice;                /* Undo all result, shown until the next action */
+	QString m_failedLabel;           /* control the camera didn't take (last Apply) */
+	QPointer<QWidget> m_watchedDock; /* QDockWidget with the event filter */
 };

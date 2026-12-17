@@ -1106,6 +1106,17 @@ void PTZControls::currentChanged(QModelIndex current, QModelIndex previous)
 				&PTZControls::presetUpdateActions);
 		connect(ptz, &PTZDevice::settingsChanged, this, &PTZControls::settingsChanged);
 		connect(ptz, &PTZDevice::presetAutosaved, this, &PTZControls::onPresetAutosaved);
+		/* Tell the operator why scene moves and autosave stop while the
+		 * colour wizard has this camera */
+		auto paused_text = QString(obs_module_text("PTZ.Colour.Suggest.Paused")).toHtmlEscaped();
+		connect(ptz, &PTZDevice::calibrationLeaseChanged, this, [this, paused_text](bool leased) {
+			if (leased)
+				showNotice(paused_text);
+			else if (noticeLabel->isVisible() && noticeLabel->text() == paused_text)
+				noticeLabel->hide();
+		});
+		if (ptz->calibrationLeased())
+			showNotice(paused_text);
 		settingsChanged();
 	}
 
@@ -1130,6 +1141,26 @@ void PTZControls::presetSet(long long preset_id)
 
 void PTZControls::presetRecall(long long preset_id)
 {
+	/* While the colour wizard has this camera, recalls from the proc
+	 * handler (PTZ Action sources, websocket) are ignored by the device.
+	 * The dock's own recalls (list, hotkeys - which Stream Deck and
+	 * websocket can trigger as well) would move the camera off the card
+	 * and put the shot's remembered picture back mid-measurement: refuse
+	 * them and say why (the colour wizard moves the camera itself). May run
+	 * on the hotkey thread: the notice is shown from the UI thread */
+	PTZDevice *ptz = currentDevice();
+	if (ptz && ptz->calibrationLeased()) {
+		blog(LOG_INFO, "[%s] preset %lld not recalled: camera colour is being set up",
+		     QT_TO_UTF8(ptz->objectName()), preset_id);
+		QMetaObject::invokeMethod(
+			this,
+			[this]() {
+				showNotice(
+					QString(obs_module_text("PTZ.Colour.Suggest.RecallBlocked")).toHtmlEscaped());
+			},
+			Qt::QueuedConnection);
+		return;
+	}
 	callCurrentDevice("ptz_preset_recall", "preset_id", preset_id);
 }
 
@@ -1331,7 +1362,10 @@ void PTZControls::on_cameraList_customContextMenuRequested(const QPoint &pos)
 	if (action == pictureMenuAction) {
 		PTZPictureDialog::showForDevice(ptz, this);
 	} else if (action == restoreAction) {
-		ptz->applyPicture(ptz->hallProfile());
+		if (ptz->calibrationLeased())
+			showNotice(QString(obs_module_text("PTZ.Colour.Suggest.RecallBlocked")).toHtmlEscaped());
+		else
+			ptz->applyPicture(ptz->hallProfile());
 	} else if (action == checkAction) {
 		runDriftCheck(false);
 	} else if (action == calibrateAction) {
@@ -1627,6 +1661,9 @@ void PTZControls::runDriftCheck(bool quiet_when_clean)
 	QList<QPointer<PTZDevice>> devices;
 	for (auto name : ptzDeviceList.getDeviceNames()) {
 		PTZDevice *ptz = ptzDeviceList.getDeviceByName(name);
+		/* A camera whose colour is being set up is changed on purpose */
+		if (ptz && ptz->calibrationLeased())
+			continue;
 		if (ptz && !ptz->expectedPicture().isEmpty() && !ptz->pictureControls().isEmpty()) {
 			ptz->refreshPicture();
 			devices << ptz;
@@ -1643,7 +1680,7 @@ void PTZControls::runDriftCheck(bool quiet_when_clean)
 		QStringList report;
 		QList<QPointer<PTZDevice>> drifted;
 		for (auto ptz : devices) {
-			if (!ptz)
+			if (!ptz || ptz->calibrationLeased())
 				continue;
 			auto drift = ptz->pictureDrift();
 			if (drift.isEmpty())
@@ -1676,7 +1713,7 @@ void PTZControls::runDriftCheck(bool quiet_when_clean)
 			if (b != static_cast<QAbstractButton *>(fix))
 				return;
 			for (auto ptz : drifted)
-				if (ptz)
+				if (ptz && !ptz->calibrationLeased())
 					ptz->applyPicture(ptz->expectedPicture());
 		});
 		box->open();

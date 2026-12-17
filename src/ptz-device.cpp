@@ -73,7 +73,7 @@ PTZDevice::PTZDevice(OBSData config) : QObject()
 	connect(&autosave_timer, &QTimer::timeout, this, &PTZDevice::onAutosaveTimeout);
 	delayed_recall_timer.setSingleShot(true);
 	connect(&delayed_recall_timer, &QTimer::timeout, this, [this]() {
-		if (delayed_recall_preset >= 0)
+		if (delayed_recall_preset >= 0 && !calib_leased)
 			presetRecallNow(delayed_recall_preset);
 	});
 	connect(&position_timer, &QTimer::timeout, this, &PTZDevice::onPositionTimer);
@@ -260,7 +260,7 @@ void PTZDevice::preset_recall(calldata_t *cd)
 		QMetaObject::invokeMethod(this, "presetRecallDelayed", Q_ARG(int, (int)id), Q_ARG(int, (int)delay_ms),
 					  Q_ARG(bool, add_transition));
 	else
-		QMetaObject::invokeMethod(this, "presetRecallNow", Q_ARG(int, (int)id));
+		QMetaObject::invokeMethod(this, "presetRecallAutomatic", Q_ARG(int, (int)id));
 }
 
 void PTZDevice::preset_clear(calldata_t *cd)

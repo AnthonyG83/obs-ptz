@@ -13,12 +13,39 @@
 #include <QPointer>
 #include <QString>
 #include <QVariantMap>
+#include <optional>
 #include <obs.hpp>
 
 class PTZDevice;
 class QFormLayout;
 class QLabel;
 class QWidget;
+
+/* Unit of a control's numeric metadata (Phase 3, camera suggestions). Same
+ * meaning as ptzcolor::ControlUnit in src/color/camera-advisor.hpp */
+enum class PTZPictureUnit {
+	None,
+	Kelvin,         /* color_temp */
+	FNumber,        /* iris; "Closed" has no number */
+	ShutterSeconds, /* shutter: 1/60 -> 0.016667 */
+	Decibel,        /* gain */
+	Percent,        /* saturation */
+	Hertz           /* flicker: 50 / 60; "Off" has no number */
+};
+
+/* Role names of mode options (PTZPictureControl::roles). Same spelling as
+ * ptzcolor::kRole* so the advisor finds "manual" without knowing codes */
+namespace PTZPictureRole {
+inline constexpr const char *Auto = "auto";
+inline constexpr const char *Manual = "manual";
+inline constexpr const char *ShutterPriority = "shutter_priority";
+inline constexpr const char *IrisPriority = "iris_priority";
+inline constexpr const char *Bright = "bright";
+inline constexpr const char *ColourTemp = "colortemp";
+inline constexpr const char *OnePush = "onepush";
+inline constexpr const char *Indoor = "indoor";
+inline constexpr const char *Outdoor = "outdoor";
+} // namespace PTZPictureRole
 
 /*
  * Description of one adjustable picture setting. Values are the camera's own
@@ -41,7 +68,23 @@ struct PTZPictureControl {
 	QString dependsOn;
 	QList<int> dependsValues;
 
+	/* Numeric metadata (Phase 3), so the advisor never parses labels.
+	 * numbers: raw code -> number in `unit`, for option values AND range
+	 * codes (e.g. gain code -> dB). Codes without a number (iris "Closed",
+	 * flicker "Off") are simply absent. Filled by the driver (VISCA:
+	 * ptz-visca-picture.cpp); empty for drivers that have none */
+	PTZPictureUnit unit = PTZPictureUnit::None;
+	QMap<int, double> numbers;
+	/* Mode options: raw code -> PTZPictureRole name ("auto", "manual", ...) */
+	QMap<int, QString> roles;
+
 	QString valueText(int value) const;
+	/* value is declared: one of options, or min <= value <= max on the step */
+	bool allows(int value) const;
+	std::optional<double> number(int value) const;
+	QString role(int value) const; /* "" when none */
+	/* The option with that role, or nullopt */
+	std::optional<int> valueForRole(const QString &role) const;
 };
 
 /* True when control c applies under the mode values held in values */

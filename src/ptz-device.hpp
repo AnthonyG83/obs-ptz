@@ -7,8 +7,10 @@
 #pragma once
 
 #include <QObject>
+#include <QPointer>
 #include <QTimer>
 #include <QVariantMap>
+#include <functional>
 #include <optional>
 #include <obs.hpp>
 #include <obs-frontend-api.h>
@@ -122,6 +124,16 @@ protected:
 	void onAutosaveTimeout();
 	void onPositionTimer();
 
+	/* Calibration lease (Phase 3). setCalibrationLeased(true) stops
+	 * autosave_timer and delayed_recall_timer (a scene move already
+	 * waiting is dropped) and emits calibrationLeaseChanged */
+	friend class CalibLease;
+	bool calib_leased = false;
+	void setCalibrationLeased(bool leased);
+	/* setPictureValueConfirmed() calls still waiting, one per key (the
+	 * waiters are children of this device, see ptz-device-calib.cpp) */
+	QMap<QString, QPointer<QObject>> pic_set_waiters;
+
 signals:
 	void settingsChanged(OBSData settings);
 	void connectionStatusChanged(bool connected);
@@ -130,6 +142,8 @@ signals:
 	void presetAutosaved(int preset_id);
 	/* A picture refresh finished: every inquiry answered, or it timed out */
 	void pictureRefreshed(quint64 epoch);
+	/* The calibration lease was taken (true) or given back (false) */
+	void calibrationLeaseChanged(bool leased);
 
 public:
 	~PTZDevice();
@@ -214,6 +228,10 @@ protected slots:
 	 * and memory_set() with the hall additions (picture, LUT, autosave) */
 	void presetRecallNow(int preset_id);
 	void presetRecallDelayed(int preset_id, int delay_ms, bool add_transition);
+	/* An immediate recall that did not come from this plugin's own UI
+	 * (proc handler: PTZ Action sources, websocket, other plugins). Ignored
+	 * while the calibration lease is held, otherwise presetRecallNow() */
+	void presetRecallAutomatic(int preset_id);
 	void presetSaveNow(int preset_id);
 
 	void stop(calldata_t *) { QMetaObject::invokeMethod(this, "stop"); }
@@ -269,6 +287,56 @@ public:
 	 * own picture when it remembers one, otherwise the hall profile */
 	QVariantMap expectedPicture(QString *source = nullptr) const;
 	QList<PTZPictureDrift> pictureDrift() const;
+
+	/* ---- Phase 3: camera suggestions (src/ptz-device-calib.cpp) ----
+	 *
+	 * The camera-confirmed value only (settings "pic_<key>"), never the
+	 * pending one; nullopt when the camera has not reported it */
+	std::optional<int> confirmedPictureValue(const QString &key) const;
+	/* The driver can set picture values AND confirm them, so the colour
+	 * wizard may offer Apply. VISCA: true. USB/ONVIF/Pelco: false (their
+	 * cards are step-by-step instructions) */
+	virtual bool supportsPictureApply() const { return false; }
+	/* Sends the one-push white balance trigger (VISCA 81 01 04 10 05 FF).
+	 * The camera should be in its one-push WB mode first. Returns false if
+	 * the driver has none. Completion is not reported: wait (~2 s), then
+	 * refreshPicture() to read the resulting rgain/bgain */
+	virtual bool triggerWhiteBalanceOnePush() { return false; }
+
+	/* Result of setPictureValueConfirmed():
+	 *  ok        the camera confirmed exactly `requested`
+	 *  confirmed the camera's confirmed value at the end (nullopt: unknown)
+	 * ok == false covers: refused up front (see below), the camera rejected
+	 * it, no confirmation within the timeout, or it read back a different
+	 * value. Nothing is put back here: reverting is the caller's job */
+	using PictureSetCallback = std::function<void(bool ok, std::optional<int> confirmed)>;
+	/* Sends one picture value and waits for the camera to confirm it
+	 * (pending -> confirmed, via the set command completing and/or the
+	 * read-back inquiry; if neither arrives within timeout_ms, one
+	 * refreshPicture() is run and its epoch awaited, max another
+	 * timeout_ms). Refused up front, callback(false, current) on the next
+	 * event loop turn, when: !supportsPictureApply(), unknown key, the
+	 * control is not readable (can't be verified), or !control.allows(value).
+	 * The callback runs on the UI thread exactly once, unless `context` is
+	 * destroyed first (then never). A second call for the same key while one
+	 * is waiting finishes the first with ok=false.
+	 * Never used for focus, zoom, pan/tilt or presets (picture keys only) */
+	void setPictureValueConfirmed(const QString &key, int value, QObject *context, PictureSetCallback callback,
+				      int timeout_ms = 3000);
+
+	/* Calibration lease (src/color/calib-lease.hpp). While held:
+	 *  - onAutosaveTimeout()/userMoved() do not autosave (timer stopped),
+	 *  - preset_recall() from the proc handler (PTZ Action sources,
+	 *    websocket, Stream Deck) and presetRecallDelayed() (scene-driven)
+	 *    are ignored with a log line; the PTZ dock's own recalls (preset
+	 *    list, hotkeys - which Stream Deck and websocket can trigger too)
+	 *    and "Restore hall profile" are refused with a notice, because they
+	 *    would move the camera off the card or change its picture under the
+	 *    measurement; presetRecallNow() called directly (the colour
+	 *    wizard's own moves) works,
+	 *  - PTZControls::runDriftCheck() skips this device.
+	 * Only CalibLease takes and gives back the lease */
+	bool calibrationLeased() const { return calib_leased; }
 
 	/* Per preset options */
 	bool presetRemembersPicture(int preset_id);

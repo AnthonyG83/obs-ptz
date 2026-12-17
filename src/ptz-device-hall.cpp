@@ -386,6 +386,11 @@ void PTZDevice::applyPresetLut(int preset_id, const QString &old_preset_lut)
 
 void PTZDevice::presetRecallDelayed(int preset_id, int delay_ms, bool add_transition)
 {
+	/* Scene-driven moves would pull the camera off the colour chart */
+	if (calib_leased) {
+		ptz_info("scene move to preset %i ignored: camera colour is being set up", preset_id);
+		return;
+	}
 	int total = std::max(0, delay_ms);
 	if (add_transition)
 		total += std::max(0, obs_frontend_get_transition_duration());
@@ -397,6 +402,15 @@ void PTZDevice::presetRecallDelayed(int preset_id, int delay_ms, bool add_transi
 	 * delay runs out replaces the first move */
 	delayed_recall_preset = preset_id;
 	delayed_recall_timer.start(total);
+}
+
+void PTZDevice::presetRecallAutomatic(int preset_id)
+{
+	if (calib_leased) {
+		ptz_info("move to preset %i ignored: camera colour is being set up", preset_id);
+		return;
+	}
+	presetRecallNow(preset_id);
 }
 
 void PTZDevice::presetRecallNow(int preset_id)
@@ -535,6 +549,10 @@ void PTZDevice::userMoved(bool moving)
 	position_timer.stop();
 	if (fade_state == 2)
 		fadeIn();
+	/* No autosave while the colour wizard has the camera: it may aim the
+	 * camera at the chart, which must not overwrite the shot */
+	if (calib_leased)
+		return;
 	if (autosave_preset < 0 || !autosave_enabled || !presetAutosaveAllowed(autosave_preset))
 		return;
 	autosave_nudged = true;
@@ -547,7 +565,7 @@ void PTZDevice::userMoved(bool moving)
 void PTZDevice::onAutosaveTimeout()
 {
 	int id = autosave_preset;
-	if (id < 0 || !autosave_nudged)
+	if (calib_leased || id < 0 || !autosave_nudged)
 		return;
 	if (pan_speed != 0 || tilt_speed != 0 || zoom_speed != 0 || focus_speed != 0) {
 		/* Still moving; wait for the next stop */

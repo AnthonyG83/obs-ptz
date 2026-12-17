@@ -112,6 +112,9 @@ public:
 	QList<PTZPictureControl> pictureControls() const override;
 	void setPictureValue(const QString &key, int value) override;
 	void refreshPicture() override;
+	/* Phase 3: VISCA confirms picture values (completion + read-back) */
+	bool supportsPictureApply() const override { return true; }
+	bool triggerWhiteBalanceOnePush() override;
 	QVariantMap currentPosition() const override;
 	void restorePosition(const QVariantMap &pos) override;
 	void requestPositionUpdate() override;
