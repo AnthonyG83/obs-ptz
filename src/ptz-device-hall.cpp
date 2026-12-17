@@ -438,6 +438,13 @@ void PTZDevice::presetRecallNow(int preset_id)
 void PTZDevice::doPresetRecall(int preset_id)
 {
 	bool had_own_picture = last_recalled_preset >= 0 && presetRemembersPicture(last_recalled_preset);
+	/* A new recall while framing holds the black window: framing stops, the
+	 * picture stays black for the new move (the safety timer still runs) */
+	if (framing_hold) {
+		framing_hold = false;
+		fade_safety_timer.start(fade_timeout_ms);
+		emit framingHoldEnded();
+	}
 	memory_recall(preset_id);
 	last_recalled_preset = preset_id;
 
@@ -517,6 +524,7 @@ void PTZDevice::fadeStep()
 void PTZDevice::fadeIn()
 {
 	fade_safety_timer.stop();
+	endFramingHold();
 	if (fade_state != 2 && fade_state != 1)
 		return;
 	fade_state = 3;
@@ -547,6 +555,8 @@ void PTZDevice::userMoved(bool moving)
 		delayed_recall_preset = -1;
 	}
 	position_timer.stop();
+	last_manual_move_ms = QDateTime::currentMSecsSinceEpoch();
+	emit manualMove(moving);
 	if (fade_state == 2)
 		fadeIn();
 	/* No autosave while the colour wizard has the camera: it may aim the
@@ -621,7 +631,9 @@ void PTZDevice::onPositionTimer()
 		m["pos_json"] = variant_to_json(pos);
 		m_presetsModel.updatePreset(position_capture_preset, m);
 		emit moveFinished(position_capture_preset);
-		if (fade_state == 2)
+		/* Automatic framing may keep the picture black a little longer to
+		 * line the shot up (FramingController); it fades in itself */
+		if (fade_state == 2 && !beginFramingHold(position_capture_preset))
 			fadeIn();
 		return;
 	}

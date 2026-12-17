@@ -975,6 +975,23 @@ void PTZVisca::restorePosition(const QVariantMap &pos)
 		send(VISCA_CAM_FocusPos, {pos["focus_pos"].toInt()});
 }
 
+/* Automatic framing: raw absolute move, never focus, not a manual move */
+bool PTZVisca::framingMoveTo(int pan, int tilt, std::optional<int> zoom)
+{
+	if (!isConnected())
+		return false;
+	send(VISCA_PanTilt_drive_abs, {0x10, 0x10, pan, tilt});
+	if (zoom)
+		send(VISCA_CAM_Zoom_Direct, {*zoom});
+	return true;
+}
+
+void PTZVisca::framingStop()
+{
+	send(VISCA_PanTilt_drive, {0, 0});
+	send(VISCA_CAM_Zoom_Stop);
+}
+
 void PTZVisca::requestPositionUpdate()
 {
 	/* Ask directly rather than through the block inquiries, which not

@@ -142,6 +142,13 @@ target_sources(
     src/color/calib-lease.cpp
     src/color/calib-lease.hpp
     src/color/color-session-suggest.cpp
+    src/ptz-device-framing.cpp
+    src/framing/face-detect.cpp
+    src/framing/face-detect.hpp
+    src/framing/framing-rules.cpp
+    src/framing/framing-rules.hpp
+    src/framing/framing-controller.cpp
+    src/framing/framing-controller.hpp
 )
 
 option(ENABLE_USB_CAM "Enable USB camera support" ON)
@@ -231,6 +238,30 @@ if(ENABLE_TESTS)
   )
   target_include_directories(ptz-color-advisor-tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
   add_test(NAME ptz-color-advisor-tests COMMAND ptz-color-advisor-tests)
+  # Automatic framing: the YuNet port against onnxruntime golden data, and
+  # the framing rules. Pure C++, no OBS, no Qt. Add --bench to time detect()
+  add_executable(
+    ptz-framing-detect-tests
+    tests/framing/test_face_detect.cpp
+    src/framing/face-detect.cpp
+    src/framing/face-detect.hpp
+    src/color/color-math.cpp
+    src/color/color-math.hpp
+  )
+  target_include_directories(ptz-framing-detect-tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+  add_test(
+    NAME ptz-framing-detect-tests
+    COMMAND ptz-framing-detect-tests ${CMAKE_SOURCE_DIR}/data/models/yunet.bin ${CMAKE_SOURCE_DIR}/tests/framing/golden
+  )
+  add_executable(
+    ptz-framing-rules-tests
+    tests/framing/test_framing_rules.cpp
+    src/framing/framing-rules.cpp
+    src/framing/framing-rules.hpp
+    src/framing/face-detect.hpp
+  )
+  target_include_directories(ptz-framing-rules-tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+  add_test(NAME ptz-framing-rules-tests COMMAND ptz-framing-rules-tests)
 endif()
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})

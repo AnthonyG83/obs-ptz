@@ -134,6 +134,18 @@ protected:
 	 * waiters are children of this device, see ptz-device-calib.cpp) */
 	QMap<QString, QPointer<QObject>> pic_set_waiters;
 
+	/* Automatic framing (src/ptz-device-framing.cpp, hooks in
+	 * ptz-device-hall.cpp): see the public section below */
+	std::function<int(int preset_id)> framing_hold_hook;
+	bool framing_hold = false;
+	qint64 last_manual_move_ms = 0;
+	QString framing_units_json;
+	/* onPositionTimer(): asks the hook whether to hold the black window;
+	 * true = held (fade_safety_timer re-armed with budget + margin) */
+	bool beginFramingHold(int preset_id);
+	/* fadeIn() and the destructor: ends a hold, emits framingHoldEnded */
+	void endFramingHold();
+
 signals:
 	void settingsChanged(OBSData settings);
 	void connectionStatusChanged(bool connected);
@@ -144,6 +156,13 @@ signals:
 	void pictureRefreshed(quint64 epoch);
 	/* The calibration lease was taken (true) or given back (false) */
 	void calibrationLeaseChanged(bool leased);
+	/* Automatic framing: the black-window hold ended for any reason
+	 * (releaseFramingHold, fade_safety_timer, manual move -> fadeIn) */
+	void framingHoldEnded();
+	/* Automatic framing: the operator (or a proc-handler/websocket/joystick
+	 * move) changed pan/tilt/zoom/focus speed or sent move_abs/move_rel.
+	 * Emitted from userMoved(); framing moves never emit it */
+	void manualMove(bool moving);
 
 public:
 	~PTZDevice();
@@ -375,6 +394,55 @@ public:
 	virtual QVariantMap currentPosition() const { return {}; }
 	virtual void restorePosition(const QVariantMap &pos) { Q_UNUSED(pos); }
 	virtual void requestPositionUpdate() {}
+
+	/* ---- Automatic framing (src/framing/framing-controller.hpp) ----
+	 *
+	 * Fade state, read only. fadedToBlack(): the Program output of this
+	 * camera is fully black (fade_state == 2 and fade_level >= 1) */
+	bool fadeEnabled() const { return fade_enabled; }
+	int fadeState() const { return fade_state; }
+	double fadeLevel() const { return fade_level; }
+	bool fadedToBlack() const { return fade_state == 2 && fade_level >= 1.0; }
+	/* A preset move is still under way: fading out, or the position poll
+	 * after a recall/save has not seen the camera settle yet */
+	bool presetMoveInProgress() const { return fade_state == 1 || position_timer.isActive(); }
+	/* When userMoved() last ran (ms since the epoch, 0 = never) */
+	qint64 lastManualMoveMs() const { return last_manual_move_ms; }
+
+	/* Black-window hold (path a). The hook is called by onPositionTimer()
+	 * when the camera settled after a recall while fade_state == 2, in
+	 * place of fadeIn(). It returns the budget in ms to keep the picture
+	 * black (0 = fade in now, as before). On a hold the device re-arms
+	 * fade_safety_timer with budget + FramingController::kSafetyMarginMs so
+	 * the picture always comes back; fadeIn() (safety timer, manual move,
+	 * releaseFramingHold) ends the hold and emits framingHoldEnded. One
+	 * hook per device (the FramingController); an empty function removes it */
+	void setFramingHoldHook(std::function<int(int preset_id)> hook) { framing_hold_hook = std::move(hook); }
+	bool framingHoldActive() const { return framing_hold; }
+	/* Ends the hold and fades in (no-op without a hold) */
+	void releaseFramingHold();
+
+	/* Framing moves: absolute move to raw driver units (as
+	 * currentPosition() reports "pan_pos"/"tilt_pos"/"zoom_pos"). Never
+	 * focus, not a manual move (no userMoved, no autosave), never touches
+	 * the preset's stored position. Drivers without absolute position
+	 * return false from supportsFramingMoves() (the feature is hidden).
+	 * framingMoveTo returns false if it could not be sent */
+	virtual bool supportsFramingMoves() const { return false; }
+	virtual bool framingMoveTo(int pan, int tilt, std::optional<int> zoom)
+	{
+		Q_UNUSED(pan);
+		Q_UNUSED(tilt);
+		Q_UNUSED(zoom);
+		return false;
+	}
+	/* Stops pan/tilt and zoom at once (not focus), without userMoved() */
+	virtual void framingStop() {}
+
+	/* Learned field-of-view units (FramingController), saved with the
+	 * device config as "framing_units_json" */
+	QString framingUnitsJson() const { return framing_units_json; }
+	void setFramingUnitsJson(const QString &json) { framing_units_json = json; }
 
 	bool isLocked() const { return locked; };
 	bool isConnected() const { return connected; }

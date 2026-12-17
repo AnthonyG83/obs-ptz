@@ -10,6 +10,7 @@
 #include <QTimer>
 #include <QPointer>
 #include <QLabel>
+#include <QCheckBox>
 #include <QStyledItemDelegate>
 #include <obs.hpp>
 #if defined(ENABLE_JOYSTICK)
@@ -61,6 +62,16 @@ private:
 	void showNotice(const QString &html);
 	void runDriftCheck(bool quiet_when_clean);
 	void openCalibrate(PTZDevice *ptz, int preset_id);
+	/* Automatic framing: a row under the controls with the global switch
+	 * and the selected camera's status line (hidden when the camera or
+	 * the build cannot auto-frame) */
+	QWidget *framingRow = nullptr;
+	QCheckBox *framingCheck = nullptr;
+	QLabel *framingLabel = nullptr;
+	QList<QMetaObject::Connection> framing_connections;
+	void setupFramingUi();
+	void attachFramingUi(PTZDevice *ptz);
+	void updateFramingUi();
 
 	// Current status
 	double pan_speed = 0.0;

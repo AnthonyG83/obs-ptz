@@ -118,4 +118,8 @@ public:
 	QVariantMap currentPosition() const override;
 	void restorePosition(const QVariantMap &pos) override;
 	void requestPositionUpdate() override;
+	/* Automatic framing: absolute pan/tilt (+ zoom direct), no focus */
+	bool supportsFramingMoves() const override { return true; }
+	bool framingMoveTo(int pan, int tilt, std::optional<int> zoom) override;
+	void framingStop() override;
 };

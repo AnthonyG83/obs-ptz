@@ -27,6 +27,10 @@ extern void ptz_load_controls(void);
 extern void ptz_load_color(void); /* src/color/color-filter.cpp */
 /* Waits for colour calibration worker jobs (src/color/color-session.cpp) */
 extern void ptz_unload_color(void);
+/* Automatic framing (src/framing/framing-controller.cpp): load after the
+ * devices and before the controls dock; unload before ptz_unload_color() */
+extern void ptz_load_framing(void);
+extern void ptz_unload_framing(void);
 extern void ptz_load_settings(void);
 extern void ptz_websocket_register(void);
 extern void ptz_websocket_unregister(void);

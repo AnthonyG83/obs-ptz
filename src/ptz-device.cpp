@@ -86,6 +86,15 @@ PTZDevice::PTZDevice(OBSData config) : QObject()
 
 PTZDevice::~PTZDevice()
 {
+	/* Never leave the camera's picture black: a device removed during a
+	 * move fade or an auto-framing hold gives the picture back at once */
+	framing_hold_hook = {};
+	framing_hold = false;
+	fade_anim_timer.stop();
+	fade_safety_timer.stop();
+	fade_state = 0;
+	if (fade_level > 0.0)
+		setFadeLevel(0.0);
 	ptzDeviceList.remove(this);
 	proc_handler_destroy(handler);
 	handler = nullptr;
@@ -320,6 +329,8 @@ void PTZDevice::update(OBSData config)
 		color_model_default_json = obs_data_get_string(config, "color_model_default_json");
 	if (obs_data_has_user_value(config, "chart_quad_json"))
 		color_chart_quad_json = obs_data_get_string(config, "chart_quad_json");
+	if (obs_data_has_user_value(config, "framing_units_json"))
+		framing_units_json = obs_data_get_string(config, "framing_units_json");
 	autosave_enabled = obs_data_get_bool(config, "autosave_enabled");
 	autosave_delay_ms = (int)std::clamp<long long>(obs_data_get_int(config, "autosave_delay_s"), 1, 60) * 1000;
 	if (!autosave_enabled)
@@ -352,6 +363,7 @@ void PTZDevice::save(OBSData config) const
 	obs_data_set_string(config, "calibrate_url", QT_TO_UTF8(calibrate_url));
 	obs_data_set_string(config, "color_model_default_json", QT_TO_UTF8(color_model_default_json));
 	obs_data_set_string(config, "chart_quad_json", QT_TO_UTF8(color_chart_quad_json));
+	obs_data_set_string(config, "framing_units_json", QT_TO_UTF8(framing_units_json));
 	obs_data_set_bool(config, "autosave_enabled", autosave_enabled);
 	obs_data_set_int(config, "autosave_delay_s", autosave_delay_ms / 1000);
 	obs_data_set_bool(config, "fade_enabled", fade_enabled);

@@ -23,6 +23,8 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QHBoxLayout>
+#include <QInputDialog>
 #include <QLabel>
 #include <QMessageBox>
 #include <QPushButton>
@@ -38,6 +40,7 @@
 #include "ptz-picture.hpp"
 #include "color/color-dock.hpp"
 #include "color/color-filter.hpp"
+#include "framing/framing-controller.hpp"
 #include "ptz.h"
 
 const char *ptz_joy_action_axis_names[PTZ_JOY_ACTION_LAST_VALUE] = {"None",
@@ -255,6 +258,7 @@ PTZControls::PTZControls(QWidget *parent) : QFrame(parent), ui(new Ui::PTZContro
 			notice_ptz->undoAutosave(notice_preset);
 		noticeLabel->hide();
 	});
+	setupFramingUi();
 
 	LoadConfig();
 
@@ -602,6 +606,8 @@ void PTZControls::SaveConfig()
 	obs_data_set_string(savedata, "splitter_state", ui->splitter->saveState().toBase64().constData());
 	obs_data_set_string(savedata, "vertsplitter_state", ui->vertsplitter->saveState().toBase64().constData());
 
+	if (auto *framing = ptzframe::FramingManager::instance())
+		framing->saveSettings(savedata);
 	obs_data_set_bool(savedata, "live_moves_disabled", liveMoveLockEnabled());
 	obs_data_set_bool(savedata, "autoselect_enabled", autoselectEnabled());
 	obs_data_set_bool(savedata, "operator_mode", operatorMode());
@@ -745,6 +751,8 @@ void PTZControls::LoadConfig()
 	obs_data_set_default_double(loaddata, "joystick_speed", 1.0);
 	obs_data_set_default_double(loaddata, "joystick_deadzone", 0.0);
 
+	if (auto *framing = ptzframe::FramingManager::instance())
+		framing->loadSettings(loaddata);
 	live_move_lock_enabled = obs_data_get_bool(loaddata, "live_moves_disabled");
 	autoselect_enabled = obs_data_get_bool(loaddata, "autoselect_enabled");
 	setOperatorMode(obs_data_get_bool(loaddata, "operator_mode"));
@@ -1121,6 +1129,7 @@ void PTZControls::currentChanged(QModelIndex current, QModelIndex previous)
 	}
 
 	updateMoveControls();
+	attachFramingUi(ptz);
 	emit currentDeviceChanged(ptz);
 }
 
@@ -1220,6 +1229,10 @@ void PTZControls::on_presetListView_customContextMenuRequested(const QPoint &pos
 	QAction *rememberAction = nullptr, *autosaveAction = nullptr, *undoAction = nullptr;
 	QAction *lutAction = nullptr, *lutClearAction = nullptr, *calibrateAction = nullptr;
 	QAction *removeColourAction = nullptr;
+	QAction *framingSaveAction = nullptr, *framingAutoAction = nullptr, *framingClearAction = nullptr;
+	auto *framingMgr = ptzframe::FramingManager::instance();
+	ptzframe::FramingController *framing = framingMgr && framingMgr->modelLoaded() ? framingMgr->controllerFor(ptz)
+										       : nullptr;
 	if (index.isValid()) {
 		presetContext.addAction(ui->actionPresetRename);
 		presetContext.addAction(ui->actionPresetSave);
@@ -1257,6 +1270,26 @@ void PTZControls::on_presetListView_customContextMenuRequested(const QPoint &pos
 				calibrateAction = presetContext.addAction(obs_module_text("PTZ.Preset.Calibrate"));
 			if (!ColorSession::presetModelJson(ptz, preset_id).isEmpty())
 				removeColourAction = presetContext.addAction(obs_module_text("PTZ.Colour.Menu.Remove"));
+			if (framing) {
+				presetContext.addSeparator();
+				framingSaveAction =
+					presetContext.addAction(obs_module_text("PTZ.Framing.SaveReference"));
+				/* The reference is the picture as it is now: only for the
+				 * shot the camera is on */
+				bool on_shot = ptz->lastRecalledPreset() == preset_id;
+				framingSaveAction->setEnabled(on_shot && framing->active());
+				framingSaveAction->setToolTip(
+					obs_module_text(on_shot ? "PTZ.Framing.SaveReference.Tooltip"
+								: "PTZ.Framing.SaveReference.MoveFirst"));
+				if (framing->hasReference(preset_id)) {
+					framingAutoAction =
+						presetContext.addAction(obs_module_text("PTZ.Framing.AutoShot"));
+					framingAutoAction->setCheckable(true);
+					framingAutoAction->setChecked(framing->autoFrameShot(preset_id));
+					framingClearAction =
+						presetContext.addAction(obs_module_text("PTZ.Framing.ClearReference"));
+				}
+			}
 		}
 	}
 	presetContext.addAction(ui->actionPresetAdd);
@@ -1281,6 +1314,13 @@ void PTZControls::on_presetListView_customContextMenuRequested(const QPoint &pos
 		ptz->setPresetLut(preset_id, QString());
 	} else if (action == calibrateAction) {
 		openCalibrate(ptz, preset_id);
+	} else if (framing && action == framingSaveAction) {
+		if (!framing->saveReferenceFromCurrent(preset_id))
+			showNotice(QString(obs_module_text("PTZ.Framing.SaveFailed")).toHtmlEscaped());
+	} else if (framing && action == framingAutoAction) {
+		framing->setAutoFrameShot(preset_id, framingAutoAction->isChecked());
+	} else if (framing && action == framingClearAction) {
+		framing->clearReference(preset_id);
 	} else if (action == removeColourAction) {
 		QMessageBox box(this);
 		box.setIcon(QMessageBox::Question);
@@ -1354,6 +1394,20 @@ void PTZControls::on_cameraList_customContextMenuRequested(const QPoint &pos)
 		if (ColorDock::instance() || !ptz->calibrateUrl().isEmpty())
 			calibrateAction = context.addAction(obs_module_text("PTZ.Dock.Calibrate"));
 	}
+	/* Automatic framing settings (only when this camera can auto-frame) */
+	QAction *framingGeneralAction = nullptr, *framingBudgetAction = nullptr, *framingForgetAction = nullptr;
+	auto *framingMgr = ptzframe::FramingManager::instance();
+	ptzframe::FramingController *framing = framingMgr && framingMgr->modelLoaded() ? framingMgr->controllerFor(ptz)
+										       : nullptr;
+	if (framing) {
+		context.addSeparator();
+		framingGeneralAction = context.addAction(obs_module_text("PTZ.Framing.GeneralRules"));
+		framingGeneralAction->setCheckable(true);
+		framingGeneralAction->setChecked(framingMgr->settings().general_rules);
+		framingGeneralAction->setToolTip(obs_module_text("PTZ.Framing.GeneralRules.Tooltip"));
+		framingBudgetAction = context.addAction(QString(obs_module_text("PTZ.Framing.Budget")) + "…");
+		framingForgetAction = context.addAction(obs_module_text("PTZ.Framing.ForgetUnits"));
+	}
 	context.addAction(ui->actionProperties);
 	QAction *action = context.exec(globalpos);
 
@@ -1370,6 +1424,21 @@ void PTZControls::on_cameraList_customContextMenuRequested(const QPoint &pos)
 		runDriftCheck(false);
 	} else if (action == calibrateAction) {
 		openCalibrate(ptz, ptz->lastRecalledPreset());
+	} else if (framing && action == framingGeneralAction) {
+		framingMgr->setGeneralRules(framingGeneralAction->isChecked());
+		SaveConfig();
+	} else if (framing && action == framingBudgetAction) {
+		bool ok = false;
+		int ms = QInputDialog::getInt(this, obs_module_text("PTZ.Framing.Name"),
+					      obs_module_text("PTZ.Framing.Budget"), framingMgr->settings().budget_ms,
+					      500, 3000, 100, &ok);
+		if (ok) {
+			framingMgr->setBudgetMs(ms);
+			SaveConfig();
+		}
+	} else if (framing && action == framingForgetAction) {
+		framing->forgetUnits();
+		SaveConfig();
 	} else if (action == powerAction) {
 		calldata cd = {};
 		calldata_set_bool(&cd, "power_on", !power_on);
@@ -1608,6 +1677,73 @@ void PTZControls::setOperatorMode(bool enable)
 	ui->actionPresetAdd->setVisible(!enable);
 	ui->actionPresetMoveUp->setVisible(!enable);
 	ui->actionPresetMoveDown->setVisible(!enable);
+}
+
+void PTZControls::setupFramingUi()
+{
+	framingRow = new QWidget(this);
+	auto *row = new QHBoxLayout(framingRow);
+	row->setContentsMargins(0, 0, 0, 0);
+	framingCheck = new QCheckBox(obs_module_text("PTZ.Framing.Enable"), framingRow);
+	framingCheck->setToolTip(obs_module_text("PTZ.Framing.Enable.Tooltip"));
+	framingLabel = new QLabel(framingRow);
+	framingLabel->setWordWrap(true);
+	framingLabel->setTextFormat(Qt::PlainText);
+	framingLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+	row->addWidget(framingCheck);
+	row->addWidget(framingLabel, 1);
+	framingRow->hide();
+	if (layout())
+		layout()->addWidget(framingRow);
+	connect(framingCheck, &QCheckBox::toggled, this, [this](bool on) {
+		if (auto *mgr = ptzframe::FramingManager::instance()) {
+			mgr->setEnabled(on);
+			SaveConfig();
+		}
+	});
+	if (auto *mgr = ptzframe::FramingManager::instance()) {
+		connect(mgr, &ptzframe::FramingManager::settingsChanged, this, &PTZControls::updateFramingUi);
+		/* Controllers are attached a moment after the camera is created */
+		connect(mgr, &ptzframe::FramingManager::controllerAttached, this, [this](PTZDevice *ptz) {
+			if (ptz && ptz == currentDevice())
+				attachFramingUi(ptz);
+		});
+	}
+}
+
+void PTZControls::attachFramingUi(PTZDevice *ptz)
+{
+	for (const auto &c : framing_connections)
+		disconnect(c);
+	framing_connections.clear();
+	auto *mgr = ptzframe::FramingManager::instance();
+	auto *framing = mgr ? mgr->controllerFor(ptz) : nullptr;
+	if (framing) {
+		framing_connections << connect(framing, &ptzframe::FramingController::statusChanged, this,
+					       &PTZControls::updateFramingUi);
+		framing_connections << connect(framing, &ptzframe::FramingController::referenceSaved, this,
+					       [this](int, bool, const QString &message) {
+						       showNotice(message.toHtmlEscaped());
+						       SaveConfig();
+					       });
+	}
+	updateFramingUi();
+}
+
+void PTZControls::updateFramingUi()
+{
+	if (!framingRow)
+		return;
+	auto *mgr = ptzframe::FramingManager::instance();
+	auto *framing = mgr && mgr->modelLoaded() ? mgr->controllerFor(currentDevice()) : nullptr;
+	framingRow->setVisible(framing != nullptr);
+	if (!framing)
+		return;
+	{
+		QSignalBlocker block(framingCheck);
+		framingCheck->setChecked(mgr->settings().enabled);
+	}
+	framingLabel->setText(framing->statusText());
 }
 
 void PTZControls::showNotice(const QString &html)
