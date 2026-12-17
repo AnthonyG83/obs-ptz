@@ -51,6 +51,17 @@
  * or recording the banner says camera changes will be seen, and every
  * Apply / Undo asks once more. Closing the dock gives the camera back.
  *
+ * Phase 4: the phone page. "Use my phone" (below the wizard) opens a
+ * PhoneDialog with a QR code and starts the PhoneBridge (src/phone/). The
+ * phone mirrors and drives THIS wizard: phoneState() describes the page
+ * from the same widgets the dock shows (texts, which buttons are shown
+ * and enabled), phoneAction() presses the same buttons. Questions that
+ * pop up a message box on the computer (on air, older fix, keep or put
+ * back camera changes, moving a live camera) go through ask(): during a
+ * phone action they are returned to the phone instead, which answers by
+ * sending the action again with the answers ("confirm"). While a phone
+ * is connected the live search keeps going when the dock is hidden.
+ *
  * Phase 1 additions: a PageSaved page ("Done ... now uses this colour fix",
  * Check it, Calibrate another), ColorDock::instance() and calibrate() so the
  * PTZ dock's "Calibrate..." actions open this dock on a camera and shot.
@@ -58,6 +69,7 @@
 #pragma once
 
 #include <QFrame>
+#include <QJsonObject>
 #include <QList>
 #include <QMetaObject>
 #include <QPointer>
@@ -74,6 +86,8 @@ class QWidget;
 class ChartView;
 class ColorSwatchGrid;
 class PTZDevice;
+class PhoneBridge;
+class PhoneDialog;
 
 class ColorDock : public QFrame {
 	Q_OBJECT
@@ -101,6 +115,17 @@ public:
 
 	/* The dock created by ptz_load_controls(), or nullptr */
 	static ColorDock *instance() { return s_instance; }
+
+	/* ------------------------------------------------ phone page (Phase 4,
+	 * color-dock-phone.cpp; JSON shapes in docs/phone-api.md). UI thread */
+	/* The page as the phone shows it */
+	QJsonObject phoneState() const;
+	/* Runs {"action": ..., "confirm": {...}}; returns {"ok": true} or
+	 * {"ok": false, "error": ..., "message": ..., "confirm": {...}} */
+	QJsonObject phoneAction(const QJsonObject &request);
+	/* The picture for the phone's preview and, when outline is set, the
+	 * card corners (in that picture's pixels) to draw on it */
+	bool phonePreviewSource(QImage *image, ptzcolor::Quad *quad, bool *outline) const;
 
 public slots:
 	/* The camera picked in the PTZ dock changed (nullptr: none) */
@@ -134,6 +159,33 @@ protected:
 	void hideEvent(QHideEvent *event) override;
 
 private:
+	/* A question for the operator. On the computer: a message box with one
+	 * button per choice plus `cancel`; returns the chosen value, or empty
+	 * for cancel. During phoneAction(): the phone's answer for `id` from the
+	 * request, or (none yet) records the question for the phone and returns
+	 * empty. role: QMessageBox::ButtonRole, icon: QMessageBox::Icon */
+	struct Choice {
+		QString value;
+		QString label;
+		int role;
+	};
+	QString ask(const char *id, int icon, const QString &title, const QString &text, const QList<Choice> &choices,
+		    const QString &cancel, bool default_cancel);
+	void phoneClicked();
+	void updatePhoneButton();
+	/* A phone is connected: keep the live search going while hidden */
+	bool phoneKeepsSearching() const;
+	/* The buttons the phone can press, per page, in display order */
+	struct PhoneButton {
+		Page page;
+		const char *action;
+		QPushButton *button;
+	};
+	QList<PhoneButton> phoneButtons() const;
+	/* The button is on the current page and not hidden (the dock itself
+	 * may be hidden behind another tab) */
+	bool shownOnPage(const QWidget *w) const;
+
 	void buildUi();
 	QWidget *buildPickPage();
 	QWidget *buildHoldPage();
@@ -282,4 +334,23 @@ private:
 	QString m_notice;                /* Undo all result, shown until the next action */
 	QString m_failedLabel;           /* control the camera didn't take (last Apply) */
 	QPointer<QWidget> m_watchedDock; /* QDockWidget with the event filter */
+
+	/* Buttons built as locals before Phase 4, kept for the phone page */
+	QPushButton *m_holdBack = nullptr;
+	QPushButton *m_cornersRetake = nullptr;
+	QPushButton *m_cornersBack = nullptr;
+	QPushButton *m_resultRetake = nullptr;
+	QPushButton *m_resultOver = nullptr;
+	QPushButton *m_savedCheck = nullptr;
+	QPushButton *m_savedAnother = nullptr;
+	QPushButton *m_suggestOver = nullptr;
+
+	/* Phone page */
+	QPushButton *m_phoneButton = nullptr;
+	PhoneBridge *m_phone = nullptr;
+	QPointer<PhoneDialog> m_phoneDialog;
+	/* Set while phoneAction() runs: the phone's answers, and the question
+	 * ask() could not answer from them */
+	const QJsonObject *m_phoneAnswers = nullptr;
+	QJsonObject m_phoneQuestion;
 };

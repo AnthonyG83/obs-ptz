@@ -14,6 +14,11 @@
 #define UpstreamName "obs-ptz"
 #define UpstreamAppId "{91164700-22BC-4204-9F2D-AA8D6986A602}"
 
+; Windows Firewall rule for the phone page (ASCII only: netsh gets it on the
+; command line). Ports: src/phone/phone-bridge.cpp tries 8088, then 8089-8095.
+#define PhoneFirewallRule "PTZ Controls Hall Edition phone page"
+#define PhonePorts "8088-8095"
+
 #if MyAppName == UpstreamName
   #error The module must be named obs-ptz-hall (buildspec.json "name"); installing as obs-ptz would remove itself.
 #endif
@@ -72,10 +77,20 @@ Source: "..\release\Package\*"; DestDir: "{app}"; Flags: ignoreversion recursesu
 Source: "..\LICENSE"; Flags: dontcopy
 ; NOTE: Don't use "Flags: ignoreversion" on any shared system files
 
+[Tasks]
+; The phone page (Camera colour dock > "Use my phone") is a small web page
+; served by OBS on TCP 8088 (8089-8095 when that port is taken), only while
+; the operator has it turned on. Private networks only, OBS only.
+Name: "phonefirewall"; Description: "Allow the phone page on private networks"
+
 [Run]
-; TODO(Phase 4): allow the phone page through Windows Firewall, e.g.
-; Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""{#MyAppFullName} phone page"" dir=in action=allow protocol=TCP localport=8088 profile=private program=""{code:GetObsExe}"""; Flags: runhidden
-; and remove the rule again in [UninstallRun].
+; Remove an older copy of the rule first so it is never doubled, and so
+; unticking the box on a reinstall removes it.
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""{#PhoneFirewallRule}"""; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""{#PhoneFirewallRule}"" dir=in action=allow protocol=TCP localport={#PhonePorts} profile=private program=""{code:GetObsExe}"" enable=yes"; Flags: runhidden waituntilterminated; Tasks: phonefirewall
+
+[UninstallRun]
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""{#PhoneFirewallRule}"""; Flags: runhidden waituntilterminated; RunOnceId: "RemovePhoneFirewallRule"
 
 [Code]
 const
@@ -167,6 +182,12 @@ begin
     if not RegQueryStringValue(HKLM32, 'Software\OBS Studio', '', Result) or (Result = '') then
       Result := ExpandConstant('{commonpf64}\obs-studio');
   Result := RemoveBackslashUnlessRoot(Result);
+end;
+
+{ obs64.exe, for the phone page firewall rule }
+function GetObsExe(Param: String): String;
+begin
+  Result := ObsInstallDir() + '\bin\64bit\obs64.exe';
 end;
 
 function DefaultObsInstallDir(): String;

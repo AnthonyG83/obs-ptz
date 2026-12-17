@@ -24,7 +24,7 @@ runs:
       uses: ./.github/actions/check-changes
       id: checks
       with:
-        checkGlob: "'*.c' '*.h' '*.cpp' '*.hpp' '*.m' '*.mm' ':!shared/**'"
+        checkGlob: "'*.c' '*.h' '*.cpp' '*.hpp' '*.m' '*.mm' ':!shared/**' ':!third_party/**'"
         diffFilter: 'ACM'
 
     - name: Install Dependencies 🛍️

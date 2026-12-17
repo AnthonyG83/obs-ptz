@@ -24,6 +24,7 @@
 #include <mutex>
 #include "calib-lease.hpp"
 #include "color-filter.hpp"
+#include "phone/phone-bridge.hpp"
 #include "ptz-device.hpp"
 #include "ptz.h"
 
@@ -805,6 +806,8 @@ void ColorSession::waitForWorkers()
 
 extern "C" void ptz_unload_color(void)
 {
+	/* The phone page's threads stop first: they reach the dock */
+	PhoneBridge::shutdownAll();
 	/* Give every camera back (autosave and automatic moves resume) */
 	CalibLease::releaseAll();
 	ColorSession::waitForWorkers();

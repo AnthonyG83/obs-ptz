@@ -142,6 +142,19 @@ target_sources(
     src/color/calib-lease.cpp
     src/color/calib-lease.hpp
     src/color/color-session-suggest.cpp
+    src/color/color-dock-phone.cpp
+    src/phone/phone-pairing.cpp
+    src/phone/phone-pairing.hpp
+    src/phone/phone-server.cpp
+    src/phone/phone-server.hpp
+    src/phone/phone-bridge.cpp
+    src/phone/phone-bridge.hpp
+    src/phone/phone-dialog.cpp
+    src/phone/phone-dialog.hpp
+    src/phone/phone-qr.cpp
+    src/phone/phone-qr.hpp
+    third_party/qrcodegen/qrcodegen.cpp
+    third_party/qrcodegen/qrcodegen.hpp
     src/ptz-device-framing.cpp
     src/framing/face-detect.cpp
     src/framing/face-detect.hpp
@@ -262,6 +275,31 @@ if(ENABLE_TESTS)
   )
   target_include_directories(ptz-framing-rules-tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
   add_test(NAME ptz-framing-rules-tests COMMAND ptz-framing-rules-tests)
+  # Phone page pairing: codes, tokens, expiry and rate limits. Pure C++
+  add_executable(
+    ptz-phone-pairing-tests
+    tests/phone/test_pairing.cpp
+    src/phone/phone-pairing.cpp
+    src/phone/phone-pairing.hpp
+  )
+  target_include_directories(ptz-phone-pairing-tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+  add_test(NAME ptz-phone-pairing-tests COMMAND ptz-phone-pairing-tests)
+endif()
+
+# Phone page (src/phone): cpp-httplib and qrcodegen, unchanged copies in
+# third_party/ (see third_party/README.md). SYSTEM keeps their headers out
+# of our warnings; qrcodegen.cpp is built with warnings off
+target_include_directories(
+  ${CMAKE_PROJECT_NAME}
+  SYSTEM
+  PRIVATE ${CMAKE_SOURCE_DIR}/third_party/cpp-httplib ${CMAKE_SOURCE_DIR}/third_party/qrcodegen
+)
+set_source_files_properties(
+  third_party/qrcodegen/qrcodegen.cpp
+  PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W0,-w>" SKIP_AUTOMOC ON SKIP_AUTOUIC ON
+)
+if(OS_WINDOWS)
+  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE ws2_32)
 endif()
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})

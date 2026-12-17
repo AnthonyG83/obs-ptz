@@ -15,6 +15,7 @@
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QHideEvent>
+#include <QJsonArray>
 #include <QLabel>
 #include <QMessageBox>
 #include <QPainter>
@@ -30,6 +31,8 @@
 #include <algorithm>
 #include <cmath>
 #include "chart-view.hpp"
+#include "phone/phone-bridge.hpp"
+#include "phone/phone-dialog.hpp"
 #include "ptz-device.hpp"
 #include "ptz-list-model.hpp"
 
@@ -266,6 +269,9 @@ ColorDock::~ColorDock()
 {
 	if (s_instance == this)
 		s_instance = nullptr;
+	/* The phone page's threads never outlive the dock */
+	if (m_phone)
+		m_phone->stop();
 }
 
 PTZDevice *ColorDock::device() const
@@ -299,6 +305,30 @@ void ColorDock::buildUi()
 	m_stack->addWidget(buildSavedPage());
 	m_stack->addWidget(buildSuggestPage());
 	layout->addWidget(m_stack, 1);
+
+	/* Phase 4: the person holding the card can do it all from a phone */
+	m_phone = new PhoneBridge(this);
+	m_phoneButton = new QPushButton(tr_text("PTZ.Phone.Button"), this);
+	m_phoneButton->setMinimumHeight(28);
+	layout->addWidget(m_phoneButton);
+	connect(m_phoneButton, &QPushButton::clicked, this, &ColorDock::phoneClicked);
+	connect(m_phone, &PhoneBridge::runningChanged, this, [this](bool running) {
+		updatePhoneButton();
+		/* The phone kept the search going while the dock was hidden */
+		if (!running && !isVisible())
+			m_session->setDetectPaused(true);
+	});
+	connect(m_phone, &PhoneBridge::pairingChanged, this, [this]() {
+		updatePhoneButton();
+		if (phoneKeepsSearching())
+			m_session->setDetectPaused(false);
+		else if (!isVisible())
+			m_session->setDetectPaused(true);
+	});
+	connect(m_phone, &PhoneBridge::stoppedIdle, this, [this]() {
+		m_errorLabel->setText(tr_text("PTZ.Phone.StoppedIdle"));
+		m_errorLabel->show();
+	});
 }
 
 QWidget *ColorDock::buildPickPage()
@@ -377,7 +407,7 @@ QWidget *ColorDock::buildHoldPage()
 	m_holdManual = big_button("PTZ.Colour.Hold.Manual", false, page);
 	m_holdManual->hide();
 	v->addWidget(m_holdManual);
-	auto *back = big_button("PTZ.Colour.Back", false, page);
+	auto *back = m_holdBack = big_button("PTZ.Colour.Back", false, page);
 	v->addWidget(back);
 
 	connect(m_holdRetry, &QPushButton::clicked, this, [this]() {
@@ -407,8 +437,8 @@ QWidget *ColorDock::buildCornersPage()
 	auto *read = big_button("PTZ.Colour.Corners.Read", true, page);
 	v->addWidget(read);
 	auto *row = new QHBoxLayout();
-	auto *retake = big_button("PTZ.Colour.Corners.Retake", false, page);
-	auto *back = big_button("PTZ.Colour.Back", false, page);
+	auto *retake = m_cornersRetake = big_button("PTZ.Colour.Corners.Retake", false, page);
+	auto *back = m_cornersBack = big_button("PTZ.Colour.Back", false, page);
 	row->addWidget(retake);
 	row->addWidget(back);
 	v->addLayout(row);
@@ -497,8 +527,8 @@ QWidget *ColorDock::buildResultPage()
 	v->addWidget(m_saveAllButton);
 
 	auto *row = new QHBoxLayout();
-	auto *retake = big_button("PTZ.Colour.Corners.Retake", false, page);
-	auto *over = big_button("PTZ.Colour.Result.StartOver", false, page);
+	auto *retake = m_resultRetake = big_button("PTZ.Colour.Corners.Retake", false, page);
+	auto *over = m_resultOver = big_button("PTZ.Colour.Result.StartOver", false, page);
 	row->addWidget(retake);
 	row->addWidget(over);
 	v->addLayout(row);
@@ -586,9 +616,9 @@ QWidget *ColorDock::buildSavedPage()
 	m_verifyLabel = wrap_label(page, 1.1);
 	m_verifyLabel->hide();
 	v->addWidget(m_verifyLabel);
-	auto *check = big_button("PTZ.Colour.Result.Verify", true, page);
+	auto *check = m_savedCheck = big_button("PTZ.Colour.Result.Verify", true, page);
 	v->addWidget(check);
-	auto *another = big_button("PTZ.Colour.Result.Another", false, page);
+	auto *another = m_savedAnother = big_button("PTZ.Colour.Result.Another", false, page);
 	v->addWidget(another);
 	v->addStretch(1);
 
@@ -824,18 +854,12 @@ void ColorDock::startClicked()
 	 * that is on air is visible, so ask first */
 	bool recalled = false;
 	if (preset >= 0 && preset != ptz->lastRecalledPreset()) {
-		if (ptz->isLive()) {
-			QMessageBox box(this);
-			box.setIcon(QMessageBox::Question);
-			box.setWindowTitle(tr_text("PTZ.Colour.Pick.MoveTitle"));
-			box.setText(
-				QString(obs_module_text("PTZ.Colour.Pick.MoveLive")).arg(m_shotCombo->currentText()));
-			QPushButton *move = box.addButton(tr_text("PTZ.Colour.Pick.Move"), QMessageBox::AcceptRole);
-			box.addButton(tr_text("PTZ.Colour.Cancel"), QMessageBox::RejectRole);
-			box.exec();
-			if (box.clickedButton() != move)
-				return;
-		}
+		if (ptz->isLive() &&
+		    ask("move", QMessageBox::Question, tr_text("PTZ.Colour.Pick.MoveTitle"),
+			QString(obs_module_text("PTZ.Colour.Pick.MoveLive")).arg(m_shotCombo->currentText()),
+			{{QStringLiteral("yes"), tr_text("PTZ.Colour.Pick.Move"), QMessageBox::AcceptRole}},
+			tr_text("PTZ.Colour.Cancel"), false) != QLatin1String("yes"))
+			return;
 		QMetaObject::invokeMethod(ptz, "presetRecallNow", Q_ARG(int, preset));
 		recalled = true;
 	}
@@ -880,7 +904,7 @@ void ColorDock::startDetecting(int settle_ms)
 {
 	if (!m_session->startDetecting(settle_ms))
 		return;
-	if (!isVisible())
+	if (!isVisible() && !phoneKeepsSearching())
 		m_session->setDetectPaused(true);
 }
 
@@ -913,29 +937,20 @@ void ColorDock::saveClicked(bool for_shot)
 	bool changes_picture = for_shot ? current == m_session->presetId()
 					: ColorSession::presetModelJson(ptz, current).isEmpty() &&
 						  (current < 0 || ptz->presetLut(current).isEmpty());
-	if (changes_picture && ptz->isLive()) {
-		QMessageBox box(this);
-		box.setIcon(QMessageBox::Question);
-		box.setWindowTitle(tr_text("PTZ.Colour.Save.OnAirTitle"));
-		box.setText(tr_text("PTZ.Colour.Save.OnAir"));
-		QPushButton *save = box.addButton(tr_text("PTZ.Colour.Save.Save"), QMessageBox::AcceptRole);
-		box.addButton(tr_text("PTZ.Colour.Cancel"), QMessageBox::RejectRole);
-		box.exec();
-		if (box.clickedButton() != save)
-			return;
-	}
+	if (changes_picture && ptz->isLive() &&
+	    ask("save_onair", QMessageBox::Question, tr_text("PTZ.Colour.Save.OnAirTitle"),
+		tr_text("PTZ.Colour.Save.OnAir"),
+		{{QStringLiteral("yes"), tr_text("PTZ.Colour.Save.Save"), QMessageBox::AcceptRole}},
+		tr_text("PTZ.Colour.Cancel"), false) != QLatin1String("yes"))
+		return;
 
 	/* Never stack two corrections: an enabled "Apply LUT" filter is an
 	 * older fix */
 	if (ColorSession::olderCorrectionCount(ptz) > 0) {
-		QMessageBox box(this);
-		box.setIcon(QMessageBox::Question);
-		box.setWindowTitle(tr_text("PTZ.Colour.Save.OlderTitle"));
-		box.setText(tr_text(for_shot ? "PTZ.Colour.Save.Older" : "PTZ.Colour.Save.OlderAll"));
-		QPushButton *replace = box.addButton(tr_text("PTZ.Colour.Save.Replace"), QMessageBox::AcceptRole);
-		box.addButton(tr_text("PTZ.Colour.Cancel"), QMessageBox::RejectRole);
-		box.exec();
-		if (box.clickedButton() != replace)
+		if (ask("older", QMessageBox::Question, tr_text("PTZ.Colour.Save.OlderTitle"),
+			tr_text(for_shot ? "PTZ.Colour.Save.Older" : "PTZ.Colour.Save.OlderAll"),
+			{{QStringLiteral("yes"), tr_text("PTZ.Colour.Save.Replace"), QMessageBox::AcceptRole}},
+			tr_text("PTZ.Colour.Cancel"), false) != QLatin1String("yes"))
 			return;
 		m_session->replaceOlderCorrection();
 	}
@@ -1142,7 +1157,9 @@ bool ColorDock::eventFilter(QObject *watched, QEvent *event)
 void ColorDock::hideEvent(QHideEvent *event)
 {
 	QFrame::hideEvent(event);
-	m_session->setDetectPaused(true);
+	/* The person at the card may be using the phone page */
+	if (!phoneKeepsSearching())
+		m_session->setDetectPaused(true);
 }
 
 void ColorDock::onResultReady()
@@ -1449,7 +1466,7 @@ QWidget *ColorDock::buildSuggestPage()
 	v->addWidget(m_leaveButton);
 	m_undoAllButton = big_button("PTZ.Colour.Suggest.UndoAll", false, page);
 	v->addWidget(m_undoAllButton);
-	auto *over = big_button("PTZ.Colour.Result.StartOver", false, page);
+	auto *over = m_suggestOver = big_button("PTZ.Colour.Result.StartOver", false, page);
 	v->addWidget(over);
 	v->addStretch(1);
 	scroll->setWidget(page);
@@ -1527,36 +1544,26 @@ bool ColorDock::leaveCameraStepsAsked()
 		m_session->leaveCameraSteps(ColorSession::CameraLeave::Keep);
 		return true;
 	}
-	QMessageBox box(this);
-	box.setIcon(QMessageBox::Question);
-	box.setWindowTitle(tr_text("PTZ.Colour.Leave.Title"));
-	box.setText(tr_text("PTZ.Colour.Leave.Text"));
-	QPushButton *put_back = box.addButton(tr_text("PTZ.Colour.Leave.PutBack"), QMessageBox::AcceptRole);
-	QPushButton *keep = box.addButton(tr_text("PTZ.Colour.Leave.Keep"), QMessageBox::DestructiveRole);
-	QPushButton *stay = box.addButton(tr_text("PTZ.Colour.Leave.Stay"), QMessageBox::RejectRole);
-	box.setDefaultButton(stay);
-	box.exec();
-	if (box.clickedButton() == put_back) {
+	const QString choice =
+		ask("leave", QMessageBox::Question, tr_text("PTZ.Colour.Leave.Title"), tr_text("PTZ.Colour.Leave.Text"),
+		    {{QStringLiteral("put_back"), tr_text("PTZ.Colour.Leave.PutBack"), QMessageBox::AcceptRole},
+		     {QStringLiteral("keep"), tr_text("PTZ.Colour.Leave.Keep"), QMessageBox::DestructiveRole}},
+		    tr_text("PTZ.Colour.Leave.Stay"), true);
+	if (choice == QLatin1String("put_back")) {
 		/* Putting the camera back is a camera change too */
-		if (m_session->changesNeedOnAirConfirmation()) {
-			QMessageBox confirm(this);
-			confirm.setIcon(QMessageBox::Warning);
-			confirm.setWindowTitle(tr_text("PTZ.Colour.Suggest.OnAirConfirmTitle"));
-			confirm.setText(tr_text("PTZ.Colour.Suggest.OnAirConfirm"));
-			QPushButton *go = confirm.addButton(tr_text("PTZ.Colour.Suggest.OnAirConfirmButton"),
-							    QMessageBox::AcceptRole);
-			QPushButton *cancel = confirm.addButton(tr_text("PTZ.Colour.Cancel"), QMessageBox::RejectRole);
-			confirm.setDefaultButton(cancel);
-			confirm.exec();
-			if (confirm.clickedButton() != go)
-				return false;
-		}
+		if (m_session->changesNeedOnAirConfirmation() &&
+		    ask("onair", QMessageBox::Warning, tr_text("PTZ.Colour.Suggest.OnAirConfirmTitle"),
+			tr_text("PTZ.Colour.Suggest.OnAirConfirm"),
+			{{QStringLiteral("yes"), tr_text("PTZ.Colour.Suggest.OnAirConfirmButton"),
+			  QMessageBox::AcceptRole}},
+			tr_text("PTZ.Colour.Cancel"), true) != QLatin1String("yes"))
+			return false;
 		clearError();
 		m_notice.clear();
 		m_session->leaveCameraSteps(ColorSession::CameraLeave::PutBack);
 		return true;
 	}
-	if (box.clickedButton() == keep) {
+	if (choice == QLatin1String("keep")) {
 		m_session->leaveCameraSteps(ColorSession::CameraLeave::Keep);
 		return true;
 	}
@@ -1567,16 +1574,51 @@ bool ColorDock::confirmCameraChange()
 {
 	if (!m_session->changesNeedOnAirConfirmation())
 		return true;
-	QMessageBox box(this);
-	box.setIcon(QMessageBox::Warning);
-	box.setWindowTitle(tr_text("PTZ.Colour.Suggest.OnAirConfirmTitle"));
-	box.setText(tr_text("PTZ.Colour.Suggest.OnAirConfirm"));
-	QPushButton *go = box.addButton(tr_text("PTZ.Colour.Suggest.OnAirConfirmButton"), QMessageBox::AcceptRole);
-	QPushButton *cancel = box.addButton(tr_text("PTZ.Colour.Cancel"), QMessageBox::RejectRole);
-	box.setDefaultButton(cancel);
-	box.exec();
+	const bool go = ask("onair", QMessageBox::Warning, tr_text("PTZ.Colour.Suggest.OnAirConfirmTitle"),
+			    tr_text("PTZ.Colour.Suggest.OnAirConfirm"),
+			    {{QStringLiteral("yes"), tr_text("PTZ.Colour.Suggest.OnAirConfirmButton"),
+			      QMessageBox::AcceptRole}},
+			    tr_text("PTZ.Colour.Cancel"), true) == QLatin1String("yes");
 	/* The session may have moved on while the question was open */
-	return box.clickedButton() == go && m_session->state() == ColorSession::State::Suggesting;
+	return go && m_session->state() == ColorSession::State::Suggesting;
+}
+
+QString ColorDock::ask(const char *id, int icon, const QString &title, const QString &text,
+		       const QList<Choice> &choices, const QString &cancel, bool default_cancel)
+{
+	if (m_phoneAnswers) {
+		/* A phone pressed the button: the phone answers */
+		const QString answer = m_phoneAnswers->value(QString::fromUtf8(id)).toString();
+		for (const Choice &c : choices)
+			if (c.value == answer)
+				return answer;
+		QJsonArray list;
+		for (int i = 0; i < choices.size(); i++)
+			list.append(QJsonObject{{QStringLiteral("value"), choices[i].value},
+						{QStringLiteral("label"), choices[i].label},
+						{QStringLiteral("primary"), i == 0}});
+		m_phoneQuestion = QJsonObject{{QStringLiteral("id"), QString::fromUtf8(id)},
+					      {QStringLiteral("title"), title},
+					      {QStringLiteral("text"), text},
+					      {QStringLiteral("choices"), list},
+					      {QStringLiteral("cancel"), cancel}};
+		return QString();
+	}
+	QMessageBox box(this);
+	box.setIcon((QMessageBox::Icon)icon);
+	box.setWindowTitle(title);
+	box.setText(text);
+	QList<QPushButton *> buttons;
+	for (const Choice &c : choices)
+		buttons << box.addButton(c.label, (QMessageBox::ButtonRole)c.role);
+	QPushButton *no = box.addButton(cancel, QMessageBox::RejectRole);
+	if (default_cancel)
+		box.setDefaultButton(no);
+	box.exec();
+	for (int i = 0; i < buttons.size(); i++)
+		if (box.clickedButton() == buttons[i])
+			return choices[i].value;
+	return QString();
 }
 
 int ColorDock::cameraSuggestionCount() const

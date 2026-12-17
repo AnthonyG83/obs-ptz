@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#16181c">
+<meta name="referrer" content="no-referrer">
+<meta name="format-detection" content="telephone=no">
+<title>Camera colour</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header>
+	<div id="dot" aria-hidden="true"></div>
+	<h1 id="appTitle">Camera colour</h1>
+	<span id="onair" class="pill-onair hidden">ON AIR</span>
+</header>
+
+<div id="conn" class="conn hidden" role="status" aria-live="polite">
+	<span class="spinner" aria-hidden="true"></span>
+	<span id="connText">Disconnected — reconnecting…</span>
+</div>
+
+<main>
+	<!-- Pairing by PIN (address typed by hand, or the QR code was already used) -->
+	<section id="pair" class="card hidden" aria-labelledby="pairTitle">
+		<h2 id="pairTitle" class="title">Type the number shown on the computer</h2>
+		<input id="pin" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code"
+			aria-labelledby="pairTitle" placeholder="123456">
+		<button id="pairBtn" type="button" class="btn primary">Connect</button>
+		<div id="pairErr" class="err" role="alert"></div>
+		<p id="pairHelp" class="muted">Or scan the code on the computer again.</p>
+	</section>
+
+	<!-- Before the first state arrives -->
+	<section id="loading" class="card center">
+		<span class="spinner big-spinner" aria-hidden="true"></span>
+		<p class="muted" id="loadingText">Camera colour</p>
+	</section>
+
+	<div id="app" class="hidden">
+		<div id="live" class="banner live hidden" role="status"></div>
+
+		<section class="card" aria-live="polite">
+			<div id="title" class="camera"></div>
+			<h2 id="heading" class="title"></h2>
+			<div id="progress" class="progress hidden">
+				<div class="bar"><div id="progressFill"></div></div>
+			</div>
+			<div class="msgline">
+				<span id="busy" class="spinner hidden" aria-hidden="true"></span>
+				<p id="message" class="message"></p>
+			</div>
+			<div id="error" class="box err-box hidden" role="alert"></div>
+			<div id="hint" class="box hint-box hidden"></div>
+			<div id="notice" class="box notice-box hidden"></div>
+		</section>
+
+		<!-- Pick camera and shot -->
+		<section id="pick" class="card hidden">
+			<div id="cameraList" class="list" role="radiogroup"></div>
+			<div id="shotList" class="list" role="radiogroup"></div>
+		</section>
+
+		<!-- Hold the card: live picture with the found outline drawn by the computer -->
+		<section id="previewCard" class="card hidden">
+			<div id="detect" class="detect" role="status" aria-live="polite"></div>
+			<div class="stage">
+				<img id="preview" alt="Camera picture">
+			</div>
+			<p id="cornersOnPc" class="muted hidden"></p>
+		</section>
+
+		<!-- Result -->
+		<section id="gradeCard" class="card center hidden">
+			<div id="grade" class="grade"></div>
+			<p id="gradeText" class="muted"></p>
+			<p id="summary" class="message"></p>
+		</section>
+
+		<!-- Result tip -->
+		<section id="tip" class="card hidden">
+			<div id="tipCount" class="camera"></div>
+			<p id="tipText" class="card-text"></p>
+		</section>
+
+		<!-- Suggestion card -->
+		<section id="suggest" class="card hidden">
+			<p id="cardText" class="card-text"></p>
+			<div id="cardChange" class="change hidden"></div>
+			<p id="cardByHand" class="muted hidden"></p>
+			<ol id="cardSteps" class="steps hidden"></ol>
+		</section>
+
+		<div id="outcome" class="banner outcome hidden" role="status"></div>
+
+		<section id="actions" class="actions"></section>
+	</div>
+</main>
+
+<!-- Questions from the computer (on air, older colour fix, keep camera changes) -->
+<div id="ask" class="modal hidden" role="alertdialog" aria-modal="true"
+	aria-labelledby="askTitle" aria-describedby="askText">
+	<div class="sheet">
+		<h2 id="askTitle"></h2>
+		<p id="askText"></p>
+		<div id="askChoices"></div>
+		<button id="askCancel" type="button" class="btn secondary">Cancel</button>
+	</div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>
