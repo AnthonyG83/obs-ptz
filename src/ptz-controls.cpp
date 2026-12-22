@@ -260,6 +260,8 @@ PTZControls::PTZControls(QWidget *parent) : QFrame(parent), ui(new Ui::PTZContro
 	});
 	setupFramingUi();
 
+	/* Before LoadConfig(), which returns early when there is no saved config */
+	setOperatorMode(true);
 	LoadConfig();
 
 	/* Install an event filter to keep buttons square */
@@ -610,7 +612,7 @@ void PTZControls::SaveConfig()
 		framing->saveSettings(savedata);
 	obs_data_set_bool(savedata, "live_moves_disabled", liveMoveLockEnabled());
 	obs_data_set_bool(savedata, "autoselect_enabled", autoselectEnabled());
-	obs_data_set_bool(savedata, "operator_mode", operatorMode());
+	obs_data_set_bool(savedata, "preset_list_visible", !operatorMode());
 	obs_data_set_bool(savedata, "speed_ramp_enabled", speedRampEnabled());
 	obs_data_set_bool(savedata, "onscreen_joystick_enabled", ui->pantiltStack->currentIndex() != 0);
 	obs_data_set_bool(savedata, "joystick_enable", m_joystick_enable);
@@ -755,7 +757,10 @@ void PTZControls::LoadConfig()
 		framing->loadSettings(loaddata);
 	live_move_lock_enabled = obs_data_get_bool(loaddata, "live_moves_disabled");
 	autoselect_enabled = obs_data_get_bool(loaddata, "autoselect_enabled");
-	setOperatorMode(obs_data_get_bool(loaddata, "operator_mode"));
+	/* The older "operator_mode" key is ignored on purpose: it was saved as
+	 * false for everyone who never chose it, which would keep the preset
+	 * list on screen after an update */
+	setOperatorMode(!obs_data_get_bool(loaddata, "preset_list_visible"));
 	speed_ramp_enabled = obs_data_get_bool(loaddata, "speed_ramp_enabled");
 	ui->pantiltStack->setCurrentIndex(obs_data_get_bool(loaddata, "onscreen_joystick_enabled") ? 1 : 0);
 	m_joystick_enable = obs_data_get_bool(loaddata, "joystick_enable");
@@ -1379,7 +1384,10 @@ void PTZControls::on_cameraList_customContextMenuRequested(const QPoint &pos)
 	operatorAction->setCheckable(true);
 	operatorAction->setChecked(operatorMode());
 	operatorAction->setToolTip(obs_module_text("PTZ.Dock.OperatorMode.Tooltip"));
-	connect(operatorAction, &QAction::toggled, this, &PTZControls::setOperatorMode);
+	connect(operatorAction, &QAction::toggled, this, [this](bool on) {
+		setOperatorMode(on);
+		SaveConfig();
+	});
 
 	PTZDevice *ptz = ptzDeviceList.getDevice(index);
 	QAction *pictureMenuAction = nullptr, *restoreAction = nullptr, *checkAction = nullptr,

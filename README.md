@@ -116,7 +116,10 @@ and the small/large buttons will change the focus.
 You can also toggle autofocus on and off with the `AF` button and trigger
 a one-touch refocus action.
 
-Presets are listed on the right hand side of the dock.
+The preset list is hidden by default, so the dock only shows the move controls
+and the cameras. Presets still work from scenes and hotkeys while it is hidden.
+To show the list on the right hand side of the dock, right click on the camera
+list and untick `Operator mode (hide presets)`.
 Presets can be saved, recalled, and renamed from the dock window.
 
 To save a preset, right click on the preset that you want to change and select

@@ -51,7 +51,7 @@ private:
 	bool live_move_lock_enabled = true;
 	bool autoselect_enabled = false;
 	bool speed_ramp_enabled = false;
-	bool operator_mode = false;
+	bool operator_mode = true;
 
 	/* Hall additions */
 	QAction *pictureAction = nullptr;
