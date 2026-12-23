@@ -225,6 +225,8 @@ PTZControls::PTZControls(QWidget *parent) : QFrame(parent), ui(new Ui::PTZContro
 	QItemSelectionModel *selectionModel = ui->cameraList->selectionModel();
 	connect(selectionModel, &QItemSelectionModel::currentChanged, this, &PTZControls::currentChanged);
 	connect(&accel_timer, &QTimer::timeout, this, &PTZControls::accelTimerHandler);
+	tap_timer.setSingleShot(true);
+	connect(&tap_timer, &QTimer::timeout, this, &PTZControls::tapTimerHandler);
 
 	connect(ui->panTiltTouch, &TouchControl::positionChanged, [this](double p, double t) { setPanTilt(p, t); });
 
@@ -917,6 +919,9 @@ void PTZControls::accelTimerHandler()
 
 void PTZControls::setPanTilt(double pan, double tilt, double pan_accel_, double tilt_accel_)
 {
+	/* Any newer move or stop replaces a held arrow waiting to speed up */
+	tap_timer.stop();
+
 	pan_speed = pan;
 	tilt_speed = tilt;
 	pan_accel = pan_accel_;
@@ -935,20 +940,37 @@ void PTZControls::setPanTilt(double pan, double tilt, double pan_accel_, double 
 	calldata_free(&cd);
 }
 
+/* An arrow starts at the slowest speed and stays there for this long, so that
+ * a single tap is a small nudge. Only a longer hold speeds up. */
+static const int tap_time_ms = 250;
+static const double tap_speed = 0.05;
+static const double ramp_step = 0.05;
+
 void PTZControls::keypressPanTilt(double pan, double tilt)
 {
 	auto modifiers = QGuiApplication::keyboardModifiers();
-	double speed = 0.5;
-	double ramp = 0;
+	bool fast = modifiers.testFlag(Qt::ControlModifier);
+	bool slow = modifiers.testFlag(Qt::ShiftModifier);
+	double speed = fast ? 1.0 : tap_speed;
 
-	if (modifiers.testFlag(Qt::ControlModifier))
-		speed = 1.0;
-	else if (modifiers.testFlag(Qt::ShiftModifier))
-		speed = 0.05;
-	else if (speedRampEnabled())
-		speed = ramp = 0.05;
+	setPanTilt(pan * speed, tilt * speed);
 
-	setPanTilt(pan * speed, tilt * speed, pan * ramp, tilt * ramp);
+	if ((pan != 0 || tilt != 0) && !fast && !slow) {
+		held_pan = pan;
+		held_tilt = tilt;
+		tap_timer.start(tap_time_ms);
+	}
+}
+
+/* The arrow is still down, so it is a hold and not a tap */
+void PTZControls::tapTimerHandler()
+{
+	if (speedRampEnabled()) {
+		double speed = tap_speed + ramp_step;
+		setPanTilt(held_pan * speed, held_tilt * speed, held_pan * ramp_step, held_tilt * ramp_step);
+	} else {
+		setPanTilt(held_pan * 0.5, held_tilt * 0.5);
+	}
 }
 
 /** setZoom(double speed)
@@ -1097,6 +1119,7 @@ void PTZControls::currentChanged(QModelIndex current, QModelIndex previous)
 {
 	PTZDevice *ptz = ptzDeviceList.getDevice(previous);
 	accel_timer.stop();
+	tap_timer.stop();
 	if (ptz)
 		disconnect(ptz, nullptr, this, nullptr);
 	if (pantiltingFlag || zoomingFlag || focusingFlag)
