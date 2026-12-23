@@ -21,6 +21,7 @@ private:
 
 protected:
 	void send_immediate(const QByteArray &msg) override;
+	bool isReliableLink() const override { return true; }
 	void reset();
 	void receive_datagram(const QByteArray &packet);
 	void poll();

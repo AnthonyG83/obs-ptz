@@ -180,8 +180,9 @@ void PTZViscaOverIP::update(OBSData config)
 	}
 	if (!port)
 		port = 52381;
-	attach_interface(ViscaUDPSocket::get_interface(port));
+	/* Attaching sends the first packets, so this must be known by then */
 	quirk_visca_udp_no_seq = obs_data_get_bool(config, "quirk_visca_udp_no_seq");
+	attach_interface(ViscaUDPSocket::get_interface(port));
 }
 
 void PTZViscaOverIP::save(OBSData config) const

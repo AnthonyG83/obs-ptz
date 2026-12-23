@@ -510,6 +510,27 @@ const QMap<QString, PTZInq> PTZVisca::inquires = {
 	{"color_hue", VISCA_EnlargementFunction3Inq},
 };
 
+/* How long to wait for a reply before sending again or giving up. */
+static const int REPLY_TIMEOUT_SEQ_MS = 50;
+static const int REPLY_TIMEOUT_MS = 200;
+/* A late picture reply would be shown as the next setting's value, so slow
+ * cameras get more time for these. They are only read on request */
+static const int REPLY_TIMEOUT_PICTURE_MS = 500;
+/* Unanswered packets in a row before the camera counts as disconnected */
+static const unsigned int MAX_MISSED_REPLIES = 4;
+/* A picture setting is reported in at most 4 bytes */
+static const int MAX_PICTURE_PAYLOAD = 4;
+
+static bool is_inquiry(const PTZCmd &cmd)
+{
+	return cmd.cmd.size() > 1 && cmd.cmd[1] == 0x09;
+}
+
+static bool is_picture_inquiry(const PTZCmd &cmd)
+{
+	return is_inquiry(cmd) && !cmd.results.isEmpty() && strncmp(cmd.results[0]->name, "pic_", 4) == 0;
+}
+
 /*
  * PTZVisca Methods
  */
@@ -519,9 +540,10 @@ PTZVisca::PTZVisca(OBSData config) : PTZDevice(config)
 		active_cmd[i] = std::nullopt;
 	connect(&timeout_timer, &QTimer::timeout, this, &PTZVisca::timeout);
 	connect(&update_timer, &QTimer::timeout, this, &PTZVisca::update_timer_callback);
-	/* A picture refresh gives up on missing replies after 1.5 s */
+	/* A picture refresh gives up on missing replies after 2.7 s, just before
+	 * the callers that wait for it do (3 s) */
 	pic_refresh_timer.setSingleShot(true);
-	pic_refresh_timer.setInterval(1500);
+	pic_refresh_timer.setInterval(2700);
 	connect(&pic_refresh_timer, &QTimer::timeout, this, &PTZVisca::picRefreshDone);
 }
 
@@ -670,19 +692,34 @@ void PTZVisca::send_packet(const QByteArray &packet)
 	incrementStatistic("visca_sent_count");
 	send_immediate(packet);
 	timeout_timer.setSingleShot(true);
-	timeout_timer.start(1000 / 20); // Update 20 times a second
+	int wait_ms = REPLY_TIMEOUT_MS;
+	if (repliesHaveSequence())
+		wait_ms = REPLY_TIMEOUT_SEQ_MS;
+	else if (active_cmd[0].has_value() && is_picture_inquiry(*active_cmd[0]))
+		wait_ms = REPLY_TIMEOUT_PICTURE_MS;
+	timeout_timer.start(wait_ms);
 }
 
 void PTZVisca::timeout()
 {
-	if (isConnected() && active_cmd[0].has_value() && (timeout_retry < 3)) {
+	/* A VISCA reply does not say which inquiry it answers. Without sequence
+	 * numbers, sending an inquiry twice gets two replies, and the second
+	 * one is taken as the answer to the next inquiry, as is every reply
+	 * after it. So those are sent once, and asked again later if needed */
+	unsigned int max_retry = 3;
+	if (!repliesHaveSequence())
+		max_retry = isReliableLink() || (active_cmd[0].has_value() && is_inquiry(*active_cmd[0])) ? 0 : 1;
+
+	if (isConnected() && active_cmd[0].has_value() && timeout_retry < max_retry) {
 		send_packet(active_cmd[0].value().cmd);
 		timeout_retry++;
-	} else {
-		setConnected(false);
-		active_cmd[0] = std::nullopt;
-		send_pending();
+		return;
 	}
+	/* Nothing in slot 0 means the last command was acknowledged, not missed */
+	if (repliesHaveSequence() || (active_cmd[0].has_value() && ++missed_replies >= MAX_MISSED_REPLIES))
+		setConnected(false);
+	active_cmd[0] = std::nullopt;
+	send_pending();
 }
 
 void PTZVisca::update_timer_callback()
@@ -711,19 +748,32 @@ void PTZVisca::receive(const QByteArray &msg)
 		return;
 	ptz_debug_trace("<-- %s", msg.toHex(':').data());
 	incrementStatistic("visca_recv_count");
+	missed_replies = 0;
 	int slot = msg[1] & 0x7;
 	QByteArray inq;
+	bool inquiring = active_cmd[0].has_value() && is_inquiry(*active_cmd[0]);
 
 	switch (msg[1] & 0xf0) {
 	case VISCA_RESPONSE_ACK:
 		setConnected(true);
-		if (slot != 0) {
+		/* Inquiries are not acknowledged: this is for a command that was
+		 * sent twice, and must not take the inquiry's place */
+		if (slot != 0 && !inquiring) {
 			active_cmd[slot] = active_cmd[0];
 			active_cmd[0] = std::nullopt;
 		}
 		break;
 	case VISCA_RESPONSE_COMPLETED:
 		setConnected(true);
+		/* Late or repeated replies that can't be for what is waiting in
+		 * slot 0. Keep waiting for the real one */
+		if ((slot == 0 && msg.size() > 3 && active_cmd[0].has_value() && !inquiring) ||
+		    (slot == 0 && msg.size() - 3 > MAX_PICTURE_PAYLOAD && inquiring &&
+		     is_picture_inquiry(*active_cmd[0])) ||
+		    (slot != 0 && msg.size() == 3 && !active_cmd[slot].has_value() && inquiring)) {
+			ptz_debug("ignored a reply to something else: %s", msg.toHex(':').data());
+			break;
+		}
 		if (slot == 0)
 			timeout_timer.stop(); /* timer is only for slot 0 */
 		if (!active_cmd[slot].has_value()) {
