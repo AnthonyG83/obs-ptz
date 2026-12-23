@@ -50,7 +50,7 @@ private:
 
 	bool live_move_lock_enabled = true;
 	bool autoselect_enabled = false;
-	bool speed_ramp_enabled = false;
+	bool speed_ramp_enabled = true;
 	bool operator_mode = true;
 
 	/* Hall additions */
@@ -83,6 +83,10 @@ private:
 	double focus_speed = 0.0;
 	double focus_accel = 0.0;
 	QTimer accel_timer;
+	/* Runs while a pressed arrow may still turn out to be a single tap */
+	QTimer tap_timer;
+	double held_pan = 0.0;
+	double held_tilt = 0.0;
 
 	bool pantiltingFlag = false;
 	bool zoomingFlag = false;
@@ -165,6 +169,7 @@ private slots:
 	void on_actionPresetRename_triggered();
 
 	void accelTimerHandler();
+	void tapTimerHandler();
 
 	/* Joystick support */
 protected:
