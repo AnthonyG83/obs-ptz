@@ -322,7 +322,7 @@ void PTZPictureDialog::readFromCamera()
 		return;
 	ptz->refreshPicture();
 	statusLabel->setText(obs_module_text("PTZ.Picture.Reading"));
-	QTimer::singleShot(2500, this, [this]() {
+	QTimer::singleShot(3000, this, [this]() {
 		if (statusLabel->text() == obs_module_text("PTZ.Picture.Reading"))
 			statusLabel->setText("");
 	});
@@ -360,7 +360,7 @@ void PTZPictureDialog::checkDrift()
 		return;
 	ptz->refreshPicture();
 	statusLabel->setText(obs_module_text("PTZ.Picture.Reading"));
-	QTimer::singleShot(2500, this, [this]() {
+	QTimer::singleShot(3000, this, [this]() {
 		if (!ptz)
 			return;
 		QString source;

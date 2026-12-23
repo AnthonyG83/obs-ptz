@@ -33,6 +33,7 @@ public:
 
 protected:
 	unsigned int timeout_retry = 0;
+	unsigned int missed_replies = 0;
 	unsigned int address;
 	bool protocol_trace = false;
 	QMap<QByteArray, QByteArray> replyLast;
@@ -49,6 +50,11 @@ protected:
 
 	bool send_pantilt();
 	virtual void send_immediate(const QByteArray &msg) = 0;
+	/* Replies carry the sequence number of the packet they answer, so a
+	 * reply to an earlier copy of a packet is recognised and dropped */
+	virtual bool repliesHaveSequence() const { return false; }
+	/* Packets are never lost while connected, so none is sent twice */
+	virtual bool isReliableLink() const { return false; }
 	void send_packet(const QByteArray &msg);
 	void send(PTZCmd cmd);
 	void send(PTZCmd cmd, QList<int> args);

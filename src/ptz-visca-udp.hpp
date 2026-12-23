@@ -43,11 +43,12 @@ private:
 	QString host;
 	QHostAddress ip_address;
 	ViscaUDPSocket *iface;
-	bool quirk_visca_udp_no_seq;
+	bool quirk_visca_udp_no_seq = false;
 	void attach_interface(ViscaUDPSocket *iface);
 
 protected:
 	void send_immediate(const QByteArray &msg) override;
+	bool repliesHaveSequence() const override { return !quirk_visca_udp_no_seq; }
 	void reset();
 
 public slots:
