@@ -500,8 +500,11 @@ void PTZSettings::showDevice(const QModelIndex &index)
 	} else {
 		ui->tabWidget->setCurrentWidget(ui->generalTab);
 	}
+	/* The window may already be open but minimised or behind OBS */
+	setWindowState(windowState() & ~Qt::WindowMinimized);
 	show();
 	raise();
+	activateWindow();
 }
 
 /* ----------------------------------------------------------------- */

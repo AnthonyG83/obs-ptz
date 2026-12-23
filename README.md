@@ -68,6 +68,7 @@ Initially no PTZ cameras will be configured.
 To add a camera, click on the gear icon at the bottom of the dock window,
 or in the `Tools` menu select `PTZ Controls`.
 The PTZ Settings window will appear.
+Once a camera is listed in the dock, double click it to open its settings.
 
 The Settings window has three tabs, `General`, `Cameras` and `About`.
 The `General` tab has settings that affect every camera.

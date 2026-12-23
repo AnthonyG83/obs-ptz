@@ -1615,7 +1615,11 @@ bool PTZDeviceListDelegate::editorEvent(QEvent *event, QAbstractItemModel *model
 	if (!event || !model || !index.isValid())
 		return false;
 
-	const CellLayout l = layoutCell(index, option);
+	/* Fill in the text and font like paint() does, or some themes give a
+	 * layout that doesn't match what is on screen */
+	QStyleOptionViewItem opt(option);
+	initStyleOption(&opt, index);
+	const CellLayout l = layoutCell(index, opt);
 	QMouseEvent *mouseEvent = nullptr;
 	QPoint pos;
 
@@ -1632,7 +1636,8 @@ bool PTZDeviceListDelegate::editorEvent(QEvent *event, QAbstractItemModel *model
 	case QEvent::MouseButtonDblClick:
 		mouseEvent = static_cast<QMouseEvent *>(event);
 		pos = mouseEvent->pos();
-		if (mouseEvent->button() == Qt::LeftButton && l.text.contains(pos)) {
+		/* Anywhere on the row except the padlock, which has its own click */
+		if (mouseEvent->button() == Qt::LeftButton && !l.lock.contains(pos)) {
 			ptz_settings_show(index);
 			return true;
 		}
@@ -1649,7 +1654,9 @@ bool PTZDeviceListDelegate::helpEvent(QHelpEvent *event, QAbstractItemView *view
 	if (!event || !view || !index.isValid())
 		return false;
 
-	const CellLayout l = layoutCell(index, option);
+	QStyleOptionViewItem opt(option);
+	initStyleOption(&opt, index);
+	const CellLayout l = layoutCell(index, opt);
 	const QPoint pos = event->pos();
 
 	if (l.lock.contains(pos)) {
