@@ -59,6 +59,12 @@ private:
 	QTimer noticeTimer;
 	QPointer<PTZDevice> notice_ptz;
 	int notice_preset = -1;
+	/* A preset just added in the dock whose name is still being typed. Its
+	 * scene is created once the name is final */
+	QPointer<PTZDevice> new_scene_ptz;
+	int new_scene_preset = -1;
+	void createPendingPresetScene();
+	void createPresetScene(PTZDevice *ptz, int preset_id);
 	void showNotice(const QString &html);
 	void runDriftCheck(bool quiet_when_clean);
 	void openCalibrate(PTZDevice *ptz, int preset_id);

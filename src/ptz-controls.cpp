@@ -238,6 +238,9 @@ PTZControls::PTZControls(QWidget *parent) : QFrame(parent), ui(new Ui::PTZContro
 	connect(ui->panTiltButton_home, &QWidget::customContextMenuRequested, this,
 		&PTZControls::onHomeButtonContextMenu);
 
+	connect(ui->presetListView->itemDelegate(), &QAbstractItemDelegate::closeEditor, this,
+		&PTZControls::createPendingPresetScene);
+
 	joystickSetup();
 
 	/* Hall additions: picture settings button and a one-line notice under
@@ -1117,6 +1120,10 @@ void PTZControls::updateMoveControls()
 
 void PTZControls::currentChanged(QModelIndex current, QModelIndex previous)
 {
+	/* Switching the preset list to another camera drops an open name editor
+	 * without closeEditor() */
+	createPendingPresetScene();
+
 	PTZDevice *ptz = ptzDeviceList.getDevice(previous);
 	accel_timer.stop();
 	tap_timer.stop();
@@ -1497,10 +1504,92 @@ void PTZControls::on_actionPresetAdd_triggered()
 	model->insertRows(row, 1);
 	QModelIndex index = model->index(row, 0);
 	if (index.isValid()) {
+		/* May close the editor of the preset added before this one */
 		ui->presetListView->setCurrentIndex(index);
+		new_scene_ptz = currentDevice();
+		new_scene_preset = presetIndexToId(index);
 		ui->presetListView->edit(index);
+		if (!ui->presetListView->isPersistentEditorOpen(index))
+			createPendingPresetScene();
 	}
 	presetUpdateActions();
+}
+
+void PTZControls::createPendingPresetScene()
+{
+	QPointer<PTZDevice> ptz = new_scene_ptz;
+	int preset_id = new_scene_preset;
+	new_scene_ptz = nullptr;
+	new_scene_preset = -1;
+	if (!ptz || preset_id < 0)
+		return;
+	/* Queued: OBS adds the scene to its own list, which must not happen
+	 * while the preset list is still closing its editor */
+	QMetaObject::invokeMethod(
+		this,
+		[this, ptz, preset_id]() {
+			if (ptz)
+				createPresetScene(ptz, preset_id);
+		},
+		Qt::QueuedConnection);
+}
+
+/* Source names are shared by scenes and inputs: append a number if taken */
+static QString unusedSourceName(const QString &base)
+{
+	QString name = base;
+	for (int i = 2;; i++) {
+		OBSSourceAutoRelease existing = obs_get_source_by_name(QT_TO_UTF8(name));
+		if (!existing)
+			return name;
+		name = base + " " + QString::number(i);
+	}
+}
+
+/**
+ * Create a scene that shows the camera and recalls the preset when it goes live.
+ * OBS adds the scene to its list but does not switch to it.
+ */
+void PTZControls::createPresetScene(PTZDevice *ptz, int preset_id)
+{
+	auto *model = ptz->presetModel();
+	QString preset_name;
+	for (int row = 0; row < model->rowCount(); row++) {
+		auto index = model->index(row, 0);
+		if (presetIndexToId(index) == preset_id)
+			preset_name = index.data(Qt::DisplayRole).toString().trimmed();
+	}
+	if (preset_name.isEmpty())
+		return; /* Removed again in the meantime */
+
+	const QString scene_name = unusedSourceName(preset_name);
+	OBSSceneAutoRelease scene = obs_scene_create(QT_TO_UTF8(scene_name));
+	if (!scene) {
+		blog(LOG_ERROR, "could not create scene '%s'", QT_TO_UTF8(scene_name));
+		return;
+	}
+
+	OBSSourceAutoRelease camera = obs_get_source_by_name(QT_TO_UTF8(ptz->objectName()));
+	obs_sceneitem_t *item = camera ? obs_scene_add(scene, camera) : nullptr;
+	obs_video_info ovi;
+	if (item && obs_get_video_info(&ovi)) {
+		/* Fit to the canvas whatever resolution the camera sends */
+		vec2 bounds;
+		vec2_set(&bounds, (float)ovi.base_width, (float)ovi.base_height);
+		obs_sceneitem_set_bounds_type(item, OBS_BOUNDS_SCALE_INNER);
+		obs_sceneitem_set_bounds(item, &bounds);
+	}
+
+	OBSDataAutoRelease settings = obs_data_create();
+	ptz_action_source_preset_recall_settings(settings, ptz->getId(), (uint32_t)preset_id);
+	const QString action_name = unusedSourceName(QString("PTZ Action: %1").arg(scene_name));
+	OBSSourceAutoRelease action =
+		obs_source_create("ptz_action_source", QT_TO_UTF8(action_name), settings, nullptr);
+	if (!action || !obs_scene_add(scene, action))
+		blog(LOG_ERROR, "could not add the PTZ Action to scene '%s'", QT_TO_UTF8(scene_name));
+
+	showNotice(QString(obs_module_text(camera ? "PTZ.Preset.SceneCreated" : "PTZ.Preset.SceneCreatedNoCamera"))
+			   .arg(scene_name.toHtmlEscaped()));
 }
 
 void PTZControls::on_actionPresetRemove_triggered()

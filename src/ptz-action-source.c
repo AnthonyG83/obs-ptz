@@ -285,6 +285,14 @@ struct obs_source_info ptz_action_source = {
 	.get_properties = ptz_action_source_get_properties,
 };
 
+void ptz_action_source_preset_recall_settings(obs_data_t *settings, uint32_t device_id, uint32_t preset_id)
+{
+	obs_data_set_int(settings, "trigger", PTZ_ACTION_TRIGGER_PROGRAM_ACTIVE);
+	obs_data_set_int(settings, "device_id", device_id);
+	obs_data_set_int(settings, "action", PTZ_ACTION_PRESET_RECALL);
+	obs_data_set_int(settings, "preset_id", preset_id);
+}
+
 void ptz_load_action_source(void)
 {
 	obs_register_source(&ptz_action_source);

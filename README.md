@@ -130,6 +130,13 @@ or select `Clear Preset` to reset the name back to default.
 
 Double click to recall a preset.
 
+Adding a preset in the dock also creates an OBS scene with the same name.
+The scene shows the camera and has a `PTZ Action` that recalls the preset when
+the scene goes live. OBS doesn't switch to the new scene.
+Save the preset before using the scene, because a new preset has no camera
+position yet.
+Renaming or removing the preset later leaves the scene as it is.
+
 ### Joystick Control
 
 To enable joystick control, select the `Joystick Control` check box on the

@@ -23,6 +23,8 @@ extern "C" {
 extern void ptz_load_devices(void);
 extern void ptz_unload_devices(void);
 extern void ptz_load_action_source(void);
+/* Fill in PTZ Action settings: recall a preset when the scene goes live */
+extern void ptz_action_source_preset_recall_settings(obs_data_t *settings, uint32_t device_id, uint32_t preset_id);
 extern void ptz_load_controls(void);
 extern void ptz_load_color(void); /* src/color/color-filter.cpp */
 /* Waits for colour calibration worker jobs (src/color/color-session.cpp) */
